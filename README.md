@@ -14,7 +14,8 @@ Sanctum shows the Home Assistant frontend and adds the native companion features
 - Device commands from automations: volume, screen, brightness, flashlight, ringer mode, Do Not Disturb, media and Bluetooth
 - Assist by text or voice, with spoken replies, conversation mode and an optional launcher of its own
 - FuriOS assistant button binding
-- QR and barcode scanning for adding devices
+- Matter devices added over the phone's Bluetooth, onto Wi-Fi or Home Assistant's Thread network
+- QR code scanning when adding Z-Wave (SmartStart) and Matter devices
 - Entity detail sheets with controls and a 24 hour history graph
 - Optional integrated titlebar, pull to refresh and swipe navigation
 - Self-signed certificates pinned per host
@@ -84,15 +85,15 @@ Do Not Disturb and the screen timeout need permissions the manifest leaves out. 
 
 | Permission | Used for |
 | --- | --- |
-| `--share=network` | Home Assistant |
+| `--share=network` | Home Assistant, Matter devices and the CSA certificate ledger |
 | `--share=ipc`, `--socket=wayland`, `--socket=fallback-x11`, `--device=dri` | Display |
 | `--socket=pulseaudio` | Voice Assist and volume |
-| `--system-talk-name=org.freedesktop.NetworkManager` | Network sensors and home network detection |
+| `--system-talk-name=org.freedesktop.NetworkManager` | Network sensors, home network detection and the Wi-Fi list when adding Matter devices |
 | `--system-talk-name=org.freedesktop.Avahi` | Server discovery during setup |
 | `--system-talk-name=org.freedesktop.UPower` | Battery sensors |
 | `--system-talk-name=org.freedesktop.ModemManager1` | Mobile network sensors |
 | `--system-talk-name=org.freedesktop.login1` | Session lock, brightness and flashlight |
-| `--system-talk-name=org.bluez` | Bluetooth |
+| `--system-talk-name=org.bluez` | Bluetooth command and adding Matter devices |
 | `--talk-name=org.gnome.Mutter.DisplayConfig` | Screen state and screen commands |
 | `--talk-name=io.FuriOS.AssistantButton` | FuriOS assistant button |
 | `--talk-name=io.furios.Flashlightd` | Flashlight on FuriOS |

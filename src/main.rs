@@ -6,7 +6,7 @@ mod ui;
 
 // The window app reaches the shared modules through `crate::`.
 pub(crate) use sanctum::{
-    agent, background, config, control, ha, model, notify, server_settings, service, voice,
+    agent, background, config, control, ha, matter, model, notify, server_settings, service, voice,
 };
 
 use gettextrs::gettext;

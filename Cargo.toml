@@ -1,9 +1,9 @@
 [package]
 name = "sanctum"
-version = "1.1.2"
+version = "1.2.0"
 authors = ["AJ <aj@dunevent.net>"]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "GPL-3.0-or-later"
 description = "Adaptive Home Assistant companion for mobile Linux"
 publish = false
@@ -38,8 +38,12 @@ libsecret = { version = "0.9", features = ["v0_21"] }
 libc = "0.2"
 rxing = { version = "0.9", default-features = false, features = ["decoders", "full_barcode_format_support", "encoding_rs"] }
 log = { version = "0.4", features = ["std"] }
+matter-codec = "0.3"
+matter-commissioning = { version = "0.11", features = ["driver"] }
+matter-controller = { version = "0.19", default-features = false, features = ["ble"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 soup = { package = "soup3", version = "0.9" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 url = "2"
 webkit = { package = "webkit6", version = "0.6", features = ["v2_48"] }

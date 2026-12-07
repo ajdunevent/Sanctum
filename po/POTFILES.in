@@ -40,6 +40,7 @@ src/ui/details/lock.rs
 src/ui/details/media.rs
 src/ui/details/mod.rs
 src/ui/details/simple.rs
+src/ui/matter.rs
 src/ui/menu.rs
 src/ui/mod.rs
 src/ui/onboarding.rs

@@ -8,6 +8,7 @@ pub mod background;
 pub mod config;
 pub mod control;
 pub mod ha;
+pub mod matter;
 pub mod model;
 pub mod notify;
 pub mod reregister;

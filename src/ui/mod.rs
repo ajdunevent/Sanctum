@@ -5,6 +5,7 @@ mod certificate;
 mod controls_page;
 mod dashboard;
 mod details;
+mod matter;
 mod menu;
 mod onboarding;
 mod permission_help;

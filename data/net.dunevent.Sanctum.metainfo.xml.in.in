@@ -72,6 +72,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.0" date="2026-12-06">
+      <description>
+        <p>Matter devices can be added from Home Assistant's "Add device" flow. Sanctum sets up the device over the phone's Bluetooth, onto Wi-Fi or Home Assistant's Thread network, then hands it to Home Assistant.</p>
+      </description>
+    </release>
     <release version="1.1.2" date="2026-11-25">
       <description>
         <p>Sanctum shows its connection status in the desktop's list of apps running in the background.</p>

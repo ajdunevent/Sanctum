@@ -6,7 +6,7 @@ mod battery;
 pub mod dbus;
 pub mod location;
 mod mobile;
-mod network;
+pub(crate) mod network;
 pub mod sensor;
 pub mod system;
 

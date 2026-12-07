@@ -272,6 +272,7 @@ pub struct DashboardView {
     page_menu_handler: RefCell<Option<PageMenuHandler>>,
     default_dashboard_handler: RefCell<Option<DefaultDashboardHandler>>,
     scanner: RefCell<Option<Rc<super::scanner::Scanner>>>,
+    matter: RefCell<Option<Rc<super::matter::AddDevice>>>,
 }
 
 struct Press {
@@ -448,6 +449,7 @@ impl DashboardView {
             page_menu_handler: RefCell::default(),
             default_dashboard_handler: RefCell::default(),
             scanner: RefCell::default(),
+            matter: RefCell::default(),
         });
         this.update_user_content();
         // Capture runs before WebKit forwards the event to the page, so the
@@ -1166,6 +1168,27 @@ impl DashboardView {
         self.scanner.replace(Some(scanner));
     }
 
+    fn add_matter_device(self: &Rc<Self>, payload: &Value) {
+        if self.matter.borrow().is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let flow = super::matter::AddDevice::start(
+            &self.widget,
+            payload["active_operational_dataset"].as_str(),
+            move |success| {
+                if let Some(this) = weak.upgrade() {
+                    this.matter.take();
+                    this.send_command(
+                        "matter/commission/finish",
+                        json!({ "name": null, "success": success }),
+                    );
+                }
+            },
+        );
+        self.matter.replace(Some(flow));
+    }
+
     fn on_bus(self: &Rc<Self>, message: Value) {
         let id = message["id"].clone();
         match message["type"].as_str().unwrap_or_default() {
@@ -1179,7 +1202,8 @@ impl DashboardView {
                         "hasAssist": true,
                         "canWriteTag": false,
                         "hasExoPlayer": false,
-                        "canCommissionMatter": false,
+                        "canCommissionMatter": true,
+                        "hasMatterStatusReport": true,
                         "canImportThreadCredentials": false,
                         "hasBarCodeScanner": 1,
                         "canSetupImprov": false,
@@ -1200,6 +1224,7 @@ impl DashboardView {
             }
             "theme-update" => self.run(HEADER_STYLE.to_owned()),
             "bar_code/scan" => self.open_scanner(&message["payload"]),
+            "matter/commission" => self.add_matter_device(&message["payload"]),
             "bar_code/notify" => {
                 if let Some(scanner) = self.scanner.borrow().as_ref() {
                     scanner.notify(message["payload"]["message"].as_str().unwrap_or_default());
