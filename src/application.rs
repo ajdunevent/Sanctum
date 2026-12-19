@@ -866,7 +866,6 @@ impl Application {
             .website("https://dev.dunevent.net/aj/Sanctum")
             .issue_url("https://dev.dunevent.net/aj/Sanctum/issues")
             .license_type(gtk::License::Gpl30)
-            .developers(["AJ Dunevent"])
             .translator_credits(gettext("translator-credits"))
             .build();
         dialog.add_link(&gettext("Donate"), "https://dunevent.net/donate");
