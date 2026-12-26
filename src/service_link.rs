@@ -8,8 +8,10 @@ use gtk::gio;
 use gtk::gio::prelude::*;
 use gtk::glib;
 
-use crate::agent::Snapshot;
+use crate::agent::{Snapshot, dbus};
+use crate::config::VERSION;
 use crate::service::{self, action};
+use crate::update;
 
 type Handler = Rc<dyn Fn()>;
 
@@ -118,14 +120,35 @@ impl ServiceLink {
             .unwrap_or_default()
     }
 
-    /// Starts the service if needed. It reads the sign-in when it starts.
+    /// Starts the service if needed. It reads the sign-in when it starts. One
+    /// left running by an update is replaced.
     pub fn ensure(&self) {
-        call(
-            "org.freedesktop.Application",
-            "Activate",
-            glib::Variant::tuple_from_iter([platform_data()]),
-            true,
-        );
+        glib::spawn_future_local(async {
+            match running_version().await {
+                Running::Current => {}
+                Running::Outdated => {
+                    log::info!("The service is from an earlier version");
+                    call_future(
+                        "org.gtk.Actions",
+                        "Activate",
+                        activate_parameters(action::REPLACE),
+                        false,
+                    )
+                    .await;
+                }
+                Running::Unversioned => {
+                    log::info!("The service is from before 1.2.3; restarting it");
+                    quit_and_wait().await;
+                }
+            }
+            call_future(
+                "org.freedesktop.Application",
+                "Activate",
+                glib::Variant::tuple_from_iter([platform_data()]),
+                true,
+            )
+            .await;
+        });
     }
 
     /// Makes the service read the sign-in again, starting it if needed. It
@@ -145,6 +168,72 @@ impl ServiceLink {
         )
         .await;
     }
+}
+
+enum Running {
+    /// Includes a newer service, as when this window was open during an
+    /// update, and none at all.
+    Current,
+    Outdated,
+    /// Before 1.2.3 the service had no version to report.
+    Unversioned,
+}
+
+async fn running_version() -> Running {
+    let Ok(connection) = gio::bus_get_future(gio::BusType::Session).await else {
+        return Running::Current;
+    };
+    let id = service::id();
+    if !dbus::has_owner(&connection, &id).await {
+        return Running::Current;
+    }
+    let reply = dbus::call(
+        &connection,
+        &id,
+        &service::object_path(&id),
+        "org.gtk.Actions",
+        "Describe",
+        Some((action::VERSION,).to_variant()),
+    )
+    .await;
+    // The reply is ((enabled, parameter type, [state])).
+    let version = match reply {
+        Ok(reply) => reply
+            .child_value(0)
+            .child_value(2)
+            .try_child_value(0)
+            .and_then(|state| state.as_variant())
+            .and_then(|state| state.get::<String>()),
+        // It quit in the meantime.
+        Err(_) if !dbus::has_owner(&connection, &id).await => return Running::Current,
+        Err(_) => None,
+    };
+    match version {
+        Some(version) if update::is_older(&version, VERSION) => Running::Outdated,
+        Some(_) => Running::Current,
+        None => Running::Unversioned,
+    }
+}
+
+async fn quit_and_wait() {
+    call_future(
+        "org.gtk.Actions",
+        "Activate",
+        activate_parameters(action::QUIT),
+        false,
+    )
+    .await;
+    let Ok(connection) = gio::bus_get_future(gio::BusType::Session).await else {
+        return;
+    };
+    let id = service::id();
+    for _ in 0..50 {
+        if !dbus::has_owner(&connection, &id).await {
+            return;
+        }
+        glib::timeout_future(std::time::Duration::from_millis(100)).await;
+    }
+    log::warn!("The earlier service did not quit");
 }
 
 fn activate(name: &str, start: bool) {

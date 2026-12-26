@@ -72,6 +72,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.3" date="2026-12-25">
+      <description>
+        <p>After an update, the background service restarts as the new version by itself, once it has nothing in progress. Updating to this version still needs Sanctum to be opened once.</p>
+        <p>A notification without a tag no longer replaces an earlier one after the service restarts.</p>
+      </description>
+    </release>
     <release version="1.2.2" date="2026-12-25">
       <description>
         <p>The code scanner zooms in so codes can be read from a distance where the camera focuses, reads smaller and blurrier codes, and waits for two matching reads before sending a code. The camera preview is no longer squashed, starts faster on cameras that offer no modest size, and releases its connection after each scan.</p>

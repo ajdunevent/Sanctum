@@ -1,6 +1,7 @@
 //! Code shared by the window app and `sanctum-service`. Nothing here links
 //! GTK or WebKit, which keeps the service small.
 
+pub mod activity;
 pub mod agent;
 pub mod background;
 #[rustfmt::skip]
@@ -14,6 +15,7 @@ pub mod notify;
 pub mod reregister;
 pub mod server_settings;
 pub mod service;
+pub mod update;
 pub mod voice;
 
 use gettextrs::LocaleCategory;

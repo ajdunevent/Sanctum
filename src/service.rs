@@ -10,19 +10,25 @@ use std::time::Duration;
 use gettextrs::gettext;
 use gio::prelude::*;
 
+use crate::activity;
 use crate::agent::Agent;
-use crate::config::APP_ID;
+use crate::config::{APP_ID, VERSION};
 use crate::control::{self, Forward};
 use crate::ha;
 use crate::notify::{self, Event, Notifier};
 use crate::reregister::Reregistration;
 use crate::server_settings::ServerSettings;
+use crate::update::{self, Handover};
 
 /// Actions the service exports.
 pub mod action {
     /// Reads the sign-in again after the window app changed it.
     pub const RELOAD: &str = "reload";
     pub const QUIT: &str = "quit";
+    /// Has the installed version take over once nothing is in progress.
+    pub const REPLACE: &str = "replace";
+    /// String state: the running version. Missing before 1.2.3.
+    pub const VERSION: &str = "version";
     /// Boolean state, set when automatic registration attempts gave up.
     pub const REGISTRATION_ALERT: &str = "registration-alert";
     /// String state: the agent's `Snapshot` as JSON.
@@ -44,6 +50,14 @@ pub const REGISTRATION_NOTIFICATION: &str = "registration";
 /// Used while the keyring cannot be read.
 const KEYRING_RETRY: Duration = Duration::from_secs(30);
 const KEYRING_ATTEMPTS: u32 = 10;
+/// Quiet seconds before a restart. Covers the sensor update that follows a
+/// device command, and Flatpak finishing the installation.
+const RESTART_QUIET: u32 = 5;
+/// How long a started replacement may take to get the D-Bus name.
+const REPLACE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Seconds a replaced service keeps receiving notifications while the new
+/// one connects.
+const HANDOVER: u32 = 10;
 
 pub fn id() -> String {
     format!("{APP_ID}.Service")
@@ -55,16 +69,48 @@ pub fn object_path(id: &str) -> String {
 }
 
 pub fn run() -> glib::ExitCode {
-    let app = gio::Application::new(Some(&id()), gio::ApplicationFlags::empty());
+    let handover = Handover::from_arguments();
+    let mut flags = gio::ApplicationFlags::ALLOW_REPLACEMENT;
+    if handover.is_some() {
+        // The user can quit the old service while this one starts.
+        if !is_running() {
+            log::info!("Not starting: there is no service to replace");
+            return glib::ExitCode::SUCCESS;
+        }
+        flags |= gio::ApplicationFlags::REPLACE;
+    }
+    let app = gio::Application::new(Some(&id()), flags);
     let service: Rc<OnceCell<Rc<Service>>> = Rc::default();
     app.connect_startup(move |app| {
         let created = Service::new(app);
+        if let Some(handover) = &handover {
+            created.take_over(handover);
+        }
         created.start();
         let _ = service.set(created);
     });
     // GLib warns when `activate` has no handler; startup does the work.
     app.connect_activate(|_| {});
-    app.run()
+    app.run_with_args::<&str>(&[])
+}
+
+fn is_running() -> bool {
+    let owned = || -> Result<bool, glib::Error> {
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+        let reply = bus.call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            Some(&(id(),).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            gio::Cancellable::NONE,
+        )?;
+        Ok(reply.child_value(0).get::<bool>().unwrap_or(false))
+    };
+    owned().unwrap_or(false)
 }
 
 pub struct Service {
@@ -90,6 +136,11 @@ pub struct Service {
     /// Set from a lost connection until the next one, so each retry's brief
     /// Connecting state does not change the status.
     reconnecting: Cell<bool>,
+    update_watch: RefCell<Option<gio::FileMonitor>>,
+    /// Set while a replacement is awaited.
+    replacing: Cell<bool>,
+    /// Set once a replacement has the D-Bus name.
+    replaced: Cell<bool>,
 }
 
 impl Service {
@@ -123,6 +174,9 @@ impl Service {
             status: RefCell::default(),
             status_unsupported: Rc::default(),
             reconnecting: Cell::new(false),
+            update_watch: RefCell::default(),
+            replacing: Cell::new(false),
+            replaced: Cell::new(false),
         });
         let weak = Rc::downgrade(&this);
         let notifier = Notifier::new(app, &this.client, move |event| {
@@ -224,6 +278,20 @@ impl Service {
         });
         app.add_action(&quit);
 
+        app.add_action(&gio::SimpleAction::new_stateful(
+            action::VERSION,
+            None,
+            &VERSION.to_variant(),
+        ));
+        let replace = gio::SimpleAction::new(action::REPLACE, None);
+        let weak = Rc::downgrade(self);
+        replace.connect_activate(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.replace_when_idle();
+            }
+        });
+        app.add_action(&replace);
+
         // Notifications name these actions. Outside Flatpak, GLib delivers
         // them to the process that sent the notification, which is this one.
         let open = gio::SimpleAction::new(window_action::OPEN_CLICK, Some(glib::VariantTy::STRING));
@@ -282,6 +350,20 @@ impl Service {
                 this.check_lifetime();
             }
         };
+        let weak = Rc::downgrade(self);
+        self.app.connect_name_lost(move |_| match weak.upgrade() {
+            Some(this) => {
+                this.hand_over();
+                true
+            }
+            None => false,
+        });
+        let weak = Rc::downgrade(self);
+        self.update_watch.replace(update::watch(move || {
+            if let Some(this) = weak.upgrade() {
+                this.replace_when_idle();
+            }
+        }));
         // The watch lasts as long as the process.
         let _ = gio::bus_watch_name(
             gio::BusType::Session,
@@ -293,9 +375,62 @@ impl Service {
         self.reload();
     }
 
+    /// An alert the user was already shown is not sent again.
+    fn take_over(&self, handover: &Handover) {
+        self.reregistration.restore(handover.registration_failures);
+        if self.reregistration.gave_up() {
+            self.alert.set_state(&true.to_variant());
+        }
+        self.agent.set_location_sent_at(handover.location_sent_at);
+    }
+
+    fn replace_when_idle(self: &Rc<Self>) {
+        if self.replacing.replace(true) || self.replaced.get() {
+            return;
+        }
+        log::info!("Another version is installed; it takes over once nothing is in progress");
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            activity::idle(RESTART_QUIET).await;
+            let handover = Handover {
+                registration_failures: this.reregistration.failures(),
+                location_sent_at: this.agent.location_sent_at(),
+            };
+            match update::start_installed(&handover).await {
+                Ok(()) => glib::timeout_future(REPLACE_TIMEOUT).await,
+                Err(err) => log::warn!("Could not start the installed version: {err}"),
+            }
+            if !this.replaced.get() {
+                log::warn!("The installed version did not take over");
+                this.replacing.set(false);
+            }
+        });
+    }
+
+    /// Runs when the new service has the name. Home Assistant sends to the
+    /// connection that subscribed last, so this one delivers until the new
+    /// one has connected.
+    fn hand_over(self: &Rc<Self>) {
+        if self.replaced.replace(true) {
+            return;
+        }
+        log::info!("Another service took over");
+        self.reregistration.cancel();
+        self.agent.pause();
+        self.notifier().hand_over();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            activity::idle(HANDOVER).await;
+            this.stop();
+        });
+    }
+
     /// Without Run in Background, the service lasts only as long as the
     /// window app.
     fn check_lifetime(&self) {
+        if self.replaced.get() {
+            return;
+        }
         if !self.window_app.get() && !self.settings.boolean("run-in-background") {
             log::info!("Stopping: the window app closed and Run in Background is off");
             self.stop();
@@ -367,10 +502,12 @@ impl Service {
         self.client.set_credentials(Some(credentials));
         // A new registration, or the user trying again, starts the retries
         // over. One in progress for the same registration carries on.
-        if replaced || self.reregistration.gave_up() {
+        if replaced || (previous.is_some() && self.reregistration.gave_up()) {
             self.reregistration.cancel();
         }
-        self.clear_alert();
+        if !self.reregistration.gave_up() {
+            self.clear_alert();
+        }
         self.update_status();
         self.agent.start();
         if replaced {
@@ -389,7 +526,9 @@ impl Service {
                     return;
                 }
                 let this = self.clone();
+                let activity = activity::begin();
                 glib::spawn_future_local(async move {
+                    let _activity = activity;
                     let forward = |forward: Forward| match forward {
                         Forward::Open(click) => this.activate_window_action(
                             window_action::OPEN_CLICK,
@@ -409,6 +548,9 @@ impl Service {
     /// For a webhook or notification subscription that Home Assistant no
     /// longer recognizes.
     fn registration_lost(self: &Rc<Self>) {
+        if self.replaced.get() {
+            return;
+        }
         let Some(generation) = self.reregistration.begin() else {
             return;
         };
@@ -419,8 +561,9 @@ impl Service {
             let name = this.server.get().string("device-name");
             let registration = this
                 .reregistration
-                .run(generation, &this.client, || {
-                    ha::registration::register_device(&this.client, &name)
+                .run(generation, &this.client, async || {
+                    let _activity = activity::begin();
+                    ha::registration::register_device(&this.client, &name).await
                 })
                 .await;
             match registration {
@@ -493,7 +636,7 @@ impl Service {
     }
 
     fn update_status(&self) {
-        if self.status_unsupported.get() {
+        if self.status_unsupported.get() || self.replaced.get() {
             return;
         }
         let Some(message) = self.status_message() else {

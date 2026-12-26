@@ -759,6 +759,7 @@ impl Client {
     /// A sign-out during the write can clear the keyring first, so the entry
     /// is removed again. A new sign-in to the same server owns the entry.
     async fn write_credentials(&self, sign_in: u64, credentials: &Credentials) {
+        let _activity = crate::activity::begin();
         if let Err(err) = credentials::store(credentials).await {
             log::warn!("Could not save credentials: {err}");
         }

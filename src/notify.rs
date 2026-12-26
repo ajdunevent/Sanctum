@@ -9,6 +9,7 @@ use futures_util::StreamExt;
 use gio::prelude::*;
 use serde_json::{Value, json};
 
+use crate::activity;
 use crate::ha::{self, ConnectionState, webhook};
 
 /// Notification IDs are namespaced so tags cannot collide with other IDs the
@@ -187,6 +188,11 @@ pub struct Notifier {
     on_event: Box<dyn Fn(Event)>,
     started: Cell<bool>,
     paused: Cell<bool>,
+    /// Set once another service took over. Subscribing again would take
+    /// notifications away from it.
+    handed_over: Cell<bool>,
+    /// Numbers notifications without a tag. Starts at the current time, so
+    /// that one from an earlier run is not replaced.
     counter: Cell<u64>,
     /// Bumped per connection; a subscription loop from an older one stops.
     generation: Cell<u64>,
@@ -204,7 +210,8 @@ impl Notifier {
             on_event: Box::new(on_event),
             started: Cell::new(false),
             paused: Cell::new(false),
-            counter: Cell::new(0),
+            handed_over: Cell::new(false),
+            counter: Cell::new(glib::real_time().unsigned_abs()),
             generation: Cell::new(0),
         })
     }
@@ -232,6 +239,12 @@ impl Notifier {
         self.generation.set(self.generation.get() + 1);
     }
 
+    /// The open subscription delivers until Home Assistant switches to the
+    /// new service.
+    pub fn hand_over(&self) {
+        self.handed_over.set(true);
+    }
+
     /// After a new registration, whose webhook ID differs.
     pub fn resubscribe(self: &Rc<Self>) {
         if self.started.get() {
@@ -241,7 +254,7 @@ impl Notifier {
 
     fn on_connection(self: &Rc<Self>, state: ConnectionState) {
         self.generation.set(self.generation.get() + 1);
-        if state != ConnectionState::Connected || self.paused.get() {
+        if state != ConnectionState::Connected || self.paused.get() || self.handed_over.get() {
             return;
         }
         let generation = self.generation.get();
@@ -293,7 +306,9 @@ impl Notifier {
                     "webhook_id": webhook_id,
                     "confirm_id": confirm_id,
                 });
+                let activity = activity::begin();
                 glib::spawn_future_local(async move {
+                    let _activity = activity;
                     if let Err(err) = client.call(message).await {
                         log::info!("Notification confirm failed: {err}");
                     }
@@ -316,7 +331,9 @@ impl Notifier {
                 self.counter.set(self.counter.get() + 1);
                 let id = notice.id(self.counter.get());
                 let notifier = Rc::downgrade(self);
+                let activity = activity::begin();
                 glib::spawn_future_local(async move {
+                    let _activity = activity;
                     let Some(this) = notifier.upgrade() else {
                         return;
                     };
@@ -403,6 +420,7 @@ impl Notifier {
 /// sent or the connection does not come up.
 pub fn send_action(app: &impl IsA<gio::Application>, client: &ha::Client, event: Value) {
     let hold = app.hold();
+    let activity = activity::begin();
     let client = client.clone();
     glib::spawn_future_local(async move {
         for _ in 0..CONNECT_WAIT_STEPS {
@@ -414,6 +432,7 @@ pub fn send_action(app: &impl IsA<gio::Application>, client: &ha::Client, event:
         if let Err(err) = webhook::send(&client, "fire_event", event).await {
             log::warn!("Could not send notification action: {err}");
         }
+        drop(activity);
         drop(hold);
     });
 }

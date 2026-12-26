@@ -25,6 +25,8 @@ const CONNECTED_POLL: Duration = Duration::from_secs(5);
 pub struct Reregistration {
     running: Cell<bool>,
     gave_up: Cell<bool>,
+    /// Counted failures since the registration was lost.
+    failures: Cell<usize>,
     /// Bumped by `cancel`; a loop from an older generation stops.
     generation: Cell<u64>,
 }
@@ -53,6 +55,17 @@ impl Reregistration {
         self.generation.set(self.generation.get() + 1);
         self.running.set(false);
         self.gave_up.set(false);
+        self.failures.set(0);
+    }
+
+    pub fn failures(&self) -> usize {
+        self.failures.get()
+    }
+
+    /// Carries on from another process that had `failures`.
+    pub fn restore(&self, failures: usize) {
+        self.failures.set(failures.min(DELAYS.len()));
+        self.gave_up.set(failures >= DELAYS.len());
     }
 
     fn current(&self, generation: u64) -> bool {
@@ -71,8 +84,7 @@ impl Reregistration {
         F: Fn() -> Fut,
         Fut: std::future::Future<Output = ha::Result<T>>,
     {
-        let mut failures = 0;
-        let mut delay = DELAYS[0];
+        let mut delay = DELAYS[self.failures.get().min(DELAYS.len() - 1)];
         loop {
             if !delay.is_zero() {
                 glib::timeout_future(delay).await;
@@ -91,10 +103,12 @@ impl Reregistration {
                 Ok(value) => {
                     log::info!("Registered the device again");
                     self.running.set(false);
+                    self.failures.set(0);
                     return Some(value);
                 }
                 Err(err) if counts(&err) => {
-                    failures += 1;
+                    let failures = self.failures.get() + 1;
+                    self.failures.set(failures);
                     log::warn!(
                         "Could not register the device again ({failures} of {}): {err}",
                         DELAYS.len()
@@ -144,6 +158,21 @@ mod tests {
         assert!(state.begin().is_some());
         assert!(state.begin().is_none());
         state.cancel();
+        assert!(state.begin().is_some());
+    }
+
+    #[test]
+    fn restores_attempts() {
+        let state = Reregistration::default();
+        state.restore(2);
+        assert!(!state.gave_up());
+        assert!(state.begin().is_some());
+        let state = Reregistration::default();
+        state.restore(DELAYS.len());
+        assert!(state.gave_up());
+        assert!(state.begin().is_none());
+        state.cancel();
+        assert_eq!(state.failures(), 0);
         assert!(state.begin().is_some());
     }
 }

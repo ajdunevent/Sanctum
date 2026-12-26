@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "sanctum"
-version = "1.2.2"
+version = "1.2.3"
 dependencies = [
  "futures-channel",
  "futures-util",

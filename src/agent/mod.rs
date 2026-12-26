@@ -306,6 +306,10 @@ impl Agent {
             .unwrap_or_default()
     }
 
+    pub fn set_location_sent_at(&self, seconds: i64) {
+        self.imp().location_sent_at.set(seconds);
+    }
+
     /// Unix seconds, or 0 before the first report.
     pub fn location_sent_at(&self) -> i64 {
         self.imp().location_sent_at.get()
