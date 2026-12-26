@@ -15,18 +15,22 @@ pub struct Endpoints {
 }
 
 impl Endpoints {
-    /// `primary` is the address used at sign-in and fills any gap.
-    /// `networks` holds every name the active connections go by.
-    pub fn choose(&self, primary: &ServerUrl, networks: &[String]) -> ServerUrl {
+    /// `primary` is the address used at sign-in and fills any gap. `None`
+    /// when away from the home networks with only a private http address:
+    /// another device can hold that address there and would receive the token.
+    pub fn choose(&self, primary: &ServerUrl, networks: &Networks) -> Option<ServerUrl> {
         let at_home = networks
+            .names
             .iter()
             .any(|network| self.home_networks.contains(network));
         let chosen = if at_home {
             self.internal.as_ref()
         } else {
             self.external.as_ref().or(self.remote_ui.as_ref())
-        };
-        chosen.unwrap_or(primary).clone()
+        }
+        .unwrap_or(primary);
+        let away = networks.known && !self.home_networks.is_empty() && !at_home;
+        (!(away && chosen.is_private_http())).then(|| chosen.clone())
     }
 }
 
@@ -43,6 +47,8 @@ pub struct Networks {
     /// SSIDs, connection names such as "Home VPN", and interface names such
     /// as wg0, for matching against home networks.
     pub names: Vec<String>,
+    /// False when NetworkManager could not be asked.
+    pub known: bool,
 }
 
 pub async fn current_networks() -> Networks {
@@ -74,7 +80,10 @@ async fn query_networks() -> Result<Networks, glib::Error> {
         .get::<Vec<glib::variant::ObjectPath>>()
         .unwrap_or_default();
 
-    let mut networks = Networks::default();
+    let mut networks = Networks {
+        known: true,
+        ..Networks::default()
+    };
     for path in paths {
         let iface = "org.freedesktop.NetworkManager.Connection.Active";
         if let Some(id) = property(&bus, path.as_str(), iface, "Id")
@@ -103,29 +112,37 @@ async fn query_networks() -> Result<Networks, glib::Error> {
                 networks.names.extend(name.get::<String>());
             }
         }
-        let kind = property(&bus, path.as_str(), iface, "Type").await?;
-        if kind.get::<String>().as_deref() != Some("802-11-wireless") {
-            continue;
-        }
-        // For Wi-Fi connections the specific object is the access point.
-        let access_point = property(&bus, path.as_str(), iface, "SpecificObject").await?;
-        let Some(access_point) = access_point.get::<glib::variant::ObjectPath>() else {
-            continue;
-        };
-        let ssid = property(
-            &bus,
-            access_point.as_str(),
-            "org.freedesktop.NetworkManager.AccessPoint",
-            "Ssid",
-        )
-        .await?;
-        if let Some(bytes) = ssid.get::<Vec<u8>>().filter(|bytes| !bytes.is_empty()) {
-            let ssid = String::from_utf8_lossy(&bytes).into_owned();
+        // A connection can go away between these calls, which leaves out
+        // its name alone.
+        if let Some(ssid) = connection_ssid(&bus, path.as_str(), iface).await {
             networks.names.push(ssid.clone());
             networks.ssids.push(ssid);
         }
     }
     Ok(networks)
+}
+
+/// `None` for connections other than Wi-Fi.
+async fn connection_ssid(bus: &gio::DBusConnection, path: &str, iface: &str) -> Option<String> {
+    let kind = property(bus, path, iface, "Type").await.ok()?;
+    if kind.get::<String>().as_deref() != Some("802-11-wireless") {
+        return None;
+    }
+    // For Wi-Fi connections the specific object is the access point.
+    let access_point = property(bus, path, iface, "SpecificObject")
+        .await
+        .ok()?
+        .get::<glib::variant::ObjectPath>()?;
+    let ssid = property(
+        bus,
+        access_point.as_str(),
+        "org.freedesktop.NetworkManager.AccessPoint",
+        "Ssid",
+    )
+    .await
+    .ok()?
+    .get::<Vec<u8>>()?;
+    (!ssid.is_empty()).then(|| String::from_utf8_lossy(&ssid).into_owned())
 }
 
 async fn property(
@@ -166,13 +183,20 @@ mod tests {
         }
     }
 
+    fn on(names: &[&str]) -> Networks {
+        Networks {
+            names: names.iter().map(ToString::to_string).collect(),
+            known: true,
+            ..Networks::default()
+        }
+    }
+
     #[test]
     fn home_network_uses_internal() {
         let primary = url("http://10.0.0.2:8123");
-        let ssids = vec!["Guest".into(), "Home".into()];
         assert_eq!(
-            endpoints().choose(&primary, &ssids),
-            url("http://ha.local:8123")
+            endpoints().choose(&primary, &on(&["Guest", "Home"])),
+            Some(url("http://ha.local:8123"))
         );
     }
 
@@ -181,13 +205,13 @@ mod tests {
         let primary = url("http://10.0.0.2:8123");
         let mut endpoints = endpoints();
         assert_eq!(
-            endpoints.choose(&primary, &["Cafe".into()]),
-            url("https://ha.example.com")
+            endpoints.choose(&primary, &on(&["Cafe"])),
+            Some(url("https://ha.example.com"))
         );
         endpoints.external = None;
         assert_eq!(
-            endpoints.choose(&primary, &[]),
-            url("https://abc.ui.nabu.casa")
+            endpoints.choose(&primary, &on(&[])),
+            Some(url("https://abc.ui.nabu.casa"))
         );
     }
 
@@ -195,13 +219,37 @@ mod tests {
     fn primary_fills_gaps() {
         let primary = url("http://10.0.0.2:8123");
         assert_eq!(
-            Endpoints::default().choose(&primary, &["Home".into()]),
-            primary
+            Endpoints::default().choose(&primary, &on(&["Home"])),
+            Some(primary.clone())
         );
         let home_only = Endpoints {
             home_networks: vec!["Home".into()],
             ..Endpoints::default()
         };
-        assert_eq!(home_only.choose(&primary, &["Home".into()]), primary);
+        assert_eq!(
+            home_only.choose(&primary, &on(&["Home"])),
+            Some(primary.clone())
+        );
+    }
+
+    #[test]
+    fn private_http_stays_on_home_networks() {
+        let home_only = Endpoints {
+            home_networks: vec!["Home".into()],
+            ..Endpoints::default()
+        };
+        let private = url("http://10.0.0.2:8123");
+        assert_eq!(home_only.choose(&private, &on(&["Cafe"])), None);
+        assert_eq!(home_only.choose(&private, &on(&[])), None);
+        for safe in ["https://10.0.0.2:8123", "http://ha.example.com:8123"] {
+            assert_eq!(
+                home_only.choose(&url(safe), &on(&["Cafe"])),
+                Some(url(safe))
+            );
+        }
+        assert_eq!(
+            home_only.choose(&private, &Networks::default()),
+            Some(private.clone())
+        );
     }
 }

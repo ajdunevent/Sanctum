@@ -3,10 +3,12 @@
 use std::collections::HashMap;
 
 use super::dbus::{self, PropertyMap};
+use super::route;
 use super::sensor::Reading;
+use crate::ha::ServerUrl;
 
 pub const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
-const MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
+pub const MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
 const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
 const WIRELESS: &str = "802-11-wireless";
 /// Shown for the SSID when Wi-Fi is not connected, as the Android app does.
@@ -14,7 +16,9 @@ const NOT_CONNECTED: &str = "<not connected>";
 
 type Props = HashMap<String, glib::Variant>;
 
-pub async fn read(system: &gio::DBusConnection) -> Vec<Reading> {
+/// `server` is the address in use, if any. Its connection is described when
+/// several could be.
+pub async fn read(system: &gio::DBusConnection, server: Option<&ServerUrl>) -> Vec<Reading> {
     let Some(manager) =
         dbus::properties(system, NETWORK_MANAGER, MANAGER_PATH, NETWORK_MANAGER).await
     else {
@@ -24,14 +28,28 @@ pub async fn read(system: &gio::DBusConnection) -> Vec<Reading> {
     let primary_type = manager
         .value::<String>("PrimaryConnectionType")
         .unwrap_or_default();
-    let mut readings = vec![Reading::new("network_type", network_type(&primary_type))];
-
     let mut active = Vec::new();
     for path in object_paths(&manager, "ActiveConnections") {
         if let Some(props) = dbus::properties(system, NETWORK_MANAGER, &path, ACTIVE).await {
             active.push((path, props));
         }
     }
+
+    let primary = object_path(&manager, "PrimaryConnection");
+    let routed = match server {
+        Some(server) if is_ambiguous(&primary_type, active.iter().map(|(_, props)| props)) => {
+            route::connection_to(system, server).await
+        }
+        _ => None,
+    };
+    let routed = routed
+        .and_then(|path| active.iter().find(|(known, _)| *known == path))
+        .map(|(_, props)| props)
+        .filter(|props| is_physical(&connection_type(props)));
+    let mut readings = vec![Reading::new(
+        "network_type",
+        network_type(&routed.map_or(primary_type, connection_type)),
+    )];
 
     let wifi = active
         .iter()
@@ -78,13 +96,14 @@ pub async fn read(system: &gio::DBusConnection) -> Vec<Reading> {
         }
     }
 
-    // Addresses come from the primary connection, or the first active one.
-    let primary = object_path(&manager, "PrimaryConnection");
-    let source = active
-        .iter()
-        .find(|(path, _)| Some(path) == primary.as_ref())
-        .or_else(|| active.first())
-        .map(|(_, props)| props);
+    // Addresses come from the same connection, or the first active one.
+    let source = routed.or_else(|| {
+        active
+            .iter()
+            .find(|(path, _)| Some(path) == primary.as_ref())
+            .or_else(|| active.first())
+            .map(|(_, props)| props)
+    });
     let (ipv4, ipv6) = match source {
         Some(props) => (
             address(
@@ -109,6 +128,27 @@ pub async fn read(system: &gio::DBusConnection) -> Vec<Reading> {
     readings
 }
 
+fn connection_type(props: &Props) -> String {
+    props.value::<String>("Type").unwrap_or_default()
+}
+
+fn is_physical(connection_type: &str) -> bool {
+    matches!(
+        network_type(connection_type),
+        "wifi" | "ethernet" | "cellular" | "bluetooth"
+    )
+}
+
+/// Looking up the route takes a DNS query, so it is left out where it cannot
+/// change the answer. A VPN as the primary connection is kept.
+fn is_ambiguous<'a>(primary_type: &str, active: impl Iterator<Item = &'a Props>) -> bool {
+    is_physical(primary_type)
+        && active
+            .filter(|props| is_physical(&connection_type(props)))
+            .count()
+            > 1
+}
+
 fn network_type(connection_type: &str) -> &str {
     match connection_type {
         "" => "none",
@@ -121,7 +161,7 @@ fn network_type(connection_type: &str) -> &str {
     }
 }
 
-fn object_path(props: &Props, key: &str) -> Option<String> {
+pub fn object_path(props: &Props, key: &str) -> Option<String> {
     let path = props.get(key)?.str()?.to_owned();
     (path != "/").then_some(path)
 }
@@ -156,6 +196,8 @@ async fn address(
 
 #[cfg(test)]
 mod tests {
+    use glib::prelude::*;
+
     use super::*;
 
     #[test]
@@ -164,5 +206,21 @@ mod tests {
         assert_eq!(network_type("802-11-wireless"), "wifi");
         assert_eq!(network_type("gsm"), "cellular");
         assert_eq!(network_type("wireguard"), "vpn");
+    }
+
+    #[test]
+    fn checks_the_route_between_physical_connections() {
+        let of = |kinds: &[&str]| -> Vec<Props> {
+            kinds
+                .iter()
+                .map(|kind| Props::from([("Type".to_owned(), kind.to_variant())]))
+                .collect()
+        };
+        assert!(is_ambiguous("gsm", of(&["gsm", "802-11-wireless"]).iter()));
+        assert!(!is_ambiguous("gsm", of(&["gsm", "loopback", "tun"]).iter()));
+        assert!(!is_ambiguous(
+            "vpn",
+            of(&["vpn", "gsm", "802-11-wireless"]).iter()
+        ));
     }
 }

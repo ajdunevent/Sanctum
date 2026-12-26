@@ -451,11 +451,6 @@
       compactTabs(bar, band);
     }
   };
-  setInterval(() => {
-    if (padded.size || absorbed || absorbedButtons.length || window.sanctumTitlebar) {
-      window.sanctumPadToolbars();
-    }
-  }, 400);
 
   // Sanctum's Default Dashboard entry is hidden only when the frontend shows
   // its default dashboard, worked out as the frontend does.
@@ -491,7 +486,44 @@
       post({ type: 'default-dashboard', showing });
     }
   };
-  setInterval(reportDefault, 400);
+
+  // The frontend reports none of what these checks look for, so they repeat:
+  // quickly for a while after input or a change, slowly otherwise, and not
+  // while the page is hidden.
+  const FAST = 400;
+  const SLOW = 2000;
+  const AWAKE = 4000;
+  let awakeUntil = 0;
+  let timer = null;
+  const check = () => {
+    timer = null;
+    if (document.hidden) return;
+    const state = () => `${reported} ${menuKey} ${onDefault}`;
+    const before = state();
+    try {
+      if (padded.size || absorbed || absorbedButtons.length || window.sanctumTitlebar) {
+        window.sanctumPadToolbars();
+      }
+      reportDefault();
+    } finally {
+      const now = performance.now();
+      if (pending || state() !== before) awakeUntil = now + AWAKE;
+      timer = setTimeout(check, now < awakeUntil ? FAST : SLOW);
+    }
+  };
+  const wake = () => {
+    const slow = performance.now() >= awakeUntil;
+    awakeUntil = performance.now() + AWAKE;
+    if (!slow && timer) return;
+    clearTimeout(timer);
+    timer = setTimeout(check, FAST);
+  };
+  for (const name of [
+    'pointerdown', 'pointerup', 'keydown', 'popstate', 'location-changed', 'resize', 'load', 'visibilitychange',
+  ]) {
+    addEventListener(name, wake, { passive: true, capture: true });
+  }
+  wake();
 
   const reportViewport = () => post({ type: 'viewport', width: innerWidth });
   addEventListener('resize', reportViewport);

@@ -103,7 +103,11 @@ fn location_group(app: &Application) -> adw::PreferencesGroup {
     let update = glib::clone!(
         #[weak]
         status,
-        move || status.set_subtitle(&location_status(&service.snapshot()))
+        move || {
+            status.set_subtitle(&glib::markup_escape_text(&location_status(
+                &service.snapshot(),
+            )))
+        }
     );
     update();
     watch_agent(app, &group, update);

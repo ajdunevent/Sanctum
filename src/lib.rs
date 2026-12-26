@@ -21,7 +21,10 @@ use gettextrs::LocaleCategory;
 use self::config::{GETTEXT_PACKAGE, LOCALEDIR};
 
 pub fn init_gettext() {
-    gettextrs::setlocale(LocaleCategory::LcAll, "");
+    // SAFETY: `main` calls this before other threads exist.
+    unsafe {
+        gettextrs::setlocale(LocaleCategory::LcAll, "");
+    }
     gettextrs::bindtextdomain(GETTEXT_PACKAGE, LOCALEDIR).expect("Unable to bind the text domain");
     gettextrs::bind_textdomain_codeset(GETTEXT_PACKAGE, "UTF-8")
         .expect("Unable to set the text domain encoding");

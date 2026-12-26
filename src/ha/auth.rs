@@ -58,8 +58,8 @@ impl LoopbackFlow {
 
         let client_id = format!("http://127.0.0.1:{port}/");
         let redirect_uri = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
-        let state = glib::uuid_string_random().to_string();
-        let code_verifier = pkce_verifier();
+        let state = random_token()?;
+        let code_verifier = random_token()?;
         let code_challenge = pkce_challenge(&code_verifier);
 
         let (sender, code) = oneshot::channel();
@@ -198,15 +198,14 @@ pub async fn refresh(base: &ServerUrl, auth: &Auth) -> Result<Auth> {
     })
 }
 
-/// Home Assistant answers 200 even for unknown tokens, so only transport errors are logged.
-pub async fn revoke(base: &ServerUrl, auth: &Auth) {
+/// Home Assistant answers 200 even for unknown tokens.
+pub async fn revoke(base: &ServerUrl, auth: &Auth) -> Result<()> {
     if let Auth::OAuth { refresh_token, .. } = auth {
-        if let Err(err) =
-            http::post_form(&base.join("/auth/revoke"), &[("token", refresh_token)]).await
-        {
-            log::warn!("Token revocation failed: {err}");
-        }
+        http::post_form(&base.join("/auth/revoke"), &[("token", refresh_token)])
+            .await?
+            .error_for_status()?;
     }
+    Ok(())
 }
 
 /// Asks for the sign-in providers, which needs no token. A request that
@@ -278,14 +277,19 @@ pub fn now() -> i64 {
     glib::real_time() / 1_000_000
 }
 
-fn pkce_verifier() -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
-    (0..64)
-        .map(|_| {
-            let index = glib::random_int_range(0, ALPHABET.len() as i32) as usize;
-            ALPHABET[index] as char
-        })
-        .collect()
+/// 256 bits from the system, in the characters a PKCE verifier may have.
+/// GLib's random functions are predictable.
+fn random_token() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| Error::Protocol(err.to_string()))?;
+    Ok(base64_url(&bytes))
+}
+
+fn base64_url(bytes: &[u8]) -> String {
+    glib::base64_encode(bytes)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
 }
 
 fn pkce_challenge(verifier: &str) -> String {
@@ -293,10 +297,7 @@ fn pkce_challenge(verifier: &str) -> String {
         glib::Checksum::new(glib::ChecksumType::Sha256).expect("SHA-256 is always available");
     checksum.update(verifier.as_bytes());
     let digest = checksum.digest();
-    glib::base64_encode(&digest)
-        .trim_end_matches('=')
-        .replace('+', "-")
-        .replace('/', "_")
+    base64_url(&digest)
 }
 
 #[cfg(test)]
@@ -312,9 +313,10 @@ mod tests {
     }
 
     #[test]
-    fn pkce_verifier_is_valid() {
-        let verifier = pkce_verifier();
-        assert_eq!(verifier.len(), 64);
+    fn random_tokens_are_valid_verifiers() {
+        let verifier = random_token().unwrap();
+        assert_ne!(verifier, random_token().unwrap());
+        assert_eq!(verifier.len(), 43);
         assert!(
             verifier
                 .bytes()

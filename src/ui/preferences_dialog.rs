@@ -267,7 +267,8 @@ impl PreferencesDialog {
             imp.server_row.set_subtitle(&gettext("Not signed in"));
             imp.sign_out_row.set_sensitive(false);
         } else {
-            imp.server_row.set_subtitle(&server);
+            imp.server_row
+                .set_subtitle(&glib::markup_escape_text(&server));
             imp.mode_row.set_visible(true);
         }
         dialog.show_mode();
@@ -384,7 +385,7 @@ impl PreferencesDialog {
                 .replace("{}", &name),
             _ => gettext("Used when Assist opens"),
         };
-        row.set_subtitle(&subtitle);
+        row.set_subtitle(&glib::markup_escape_text(&subtitle));
     }
 
     #[template_callback]
@@ -425,7 +426,8 @@ impl PreferencesDialog {
             gettext("Running in the background keeps the connection open for the fastest Assist launch")
         }));
         if companion {
-            imp.device_row.set_subtitle(&app.device_info().name);
+            imp.device_row
+                .set_subtitle(&glib::markup_escape_text(&app.device_info().name));
         }
         for page in imp.companion_pages.borrow().iter() {
             let shown = page.parent().is_some();
@@ -741,11 +743,13 @@ impl PreferencesDialog {
         imp.networks_row.set_subtitle(&if networks.is_empty() {
             gettext("None")
         } else {
-            networks.join(", ")
+            glib::markup_escape_text(&networks.join(", ")).to_string()
         });
         let mut rows = Vec::new();
         for ssid in networks {
-            let row = adw::ActionRow::builder().title(&ssid).build();
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&ssid))
+                .build();
             let remove = gtk::Button::builder()
                 .icon_name("user-trash-symbolic")
                 .tooltip_text(gettext("Remove"))

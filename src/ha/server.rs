@@ -92,6 +92,12 @@ impl ServerUrl {
     }
 
     /// True for addresses that only resolve or route on a local network.
+    /// Whether the address is unencrypted and can belong to another device on
+    /// another network.
+    pub fn is_private_http(&self) -> bool {
+        self.as_str().starts_with("http://") && self.is_private()
+    }
+
     pub fn is_private(&self) -> bool {
         let host = self.host();
         let bare = host.trim_start_matches('[').trim_end_matches(']');

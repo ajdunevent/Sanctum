@@ -72,6 +72,28 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.2" date="2026-12-25">
+      <description>
+        <p>The code scanner zooms in so codes can be read from a distance where the camera focuses, reads smaller and blurrier codes, and waits for two matching reads before sending a code. The camera preview is no longer squashed, starts faster on cameras that offer no modest size, and releases its connection after each scan.</p>
+        <p>Security:</p>
+        <ul>
+          <li>Away from your home networks, Sanctum no longer uses an unencrypted private address, where another device could receive your sign-in. To use one over a VPN, add the VPN to Home Networks.</li>
+          <li>Pages of other sites embedded in a dashboard can no longer send commands to Sanctum.</li>
+          <li>Signing out also ends the session on the server when away from home, and says so when the server cannot be reached.</li>
+          <li>Libraries with known security problems were updated.</li>
+        </ul>
+        <p>Fixes:</p>
+        <ul>
+          <li>A keyring that cannot be read yet no longer signs you out.</li>
+          <li>Lost connections are noticed within a minute, so notifications resume sooner.</li>
+          <li>Cards that embed other sites load in the dashboard, and email and phone links open their apps.</li>
+          <li>The "Not registered" status clears once the device is registered again.</li>
+          <li>With Wi-Fi and mobile data both connected, the network type and address sensors describe the one that reaches Home Assistant.</li>
+          <li>Network names with special characters show in Settings, and canceling a garage door or gate move resets its slider.</li>
+        </ul>
+        <p>Sanctum checks an idle or hidden dashboard less often to save battery, sends fewer requests when it reconnects, and now uses the GNOME 51 runtime.</p>
+      </description>
+    </release>
     <release version="1.2.1" date="2026-12-19">
       <description>
         <p>The About window no longer lists individual developers.</p>

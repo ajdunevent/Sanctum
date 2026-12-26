@@ -127,6 +127,14 @@ fn cache_file() -> PathBuf {
     glib::user_cache_dir().join("sanctum").join("reply-audio")
 }
 
+fn remove_reply() {
+    if let Err(err) = std::fs::remove_file(cache_file())
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("Could not remove the played reply: {err}");
+    }
+}
+
 /// Plays a spoken reply, replacing any reply still playing. `on_done` runs
 /// once playback ends, with `true` only when the reply played to the end.
 pub fn play(bytes: &[u8], on_done: impl FnOnce(bool) + 'static) -> Result<(), String> {
@@ -157,9 +165,11 @@ pub fn play(bytes: &[u8], on_done: impl FnOnce(bool) + 'static) -> Result<(), St
             gst::BusSyncReply::Drop
         });
     }
-    player
-        .set_state(gst::State::Playing)
-        .map_err(|_| "the reply could not be played".to_owned())?;
+    if player.set_state(gst::State::Playing).is_err() {
+        let _ = player.set_state(gst::State::Null);
+        remove_reply();
+        return Err("the reply could not be played".to_owned());
+    }
     PLAYER.with(|cell| cell.replace(Some(player)));
     PLAYED.with(|cell| cell.replace(Some(Box::new(on_done))));
     Ok(())
@@ -173,6 +183,7 @@ fn end_playback(finished: bool) {
     PLAYER.with(|cell| {
         if let Some(player) = cell.take() {
             let _ = player.set_state(gst::State::Null);
+            remove_reply();
         }
     });
     if let Some(done) = PLAYED.with(RefCell::take) {

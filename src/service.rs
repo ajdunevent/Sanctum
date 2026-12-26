@@ -365,7 +365,13 @@ impl Service {
         self.client
             .set_endpoints(self.server.endpoints(credentials.registration.as_ref()));
         self.client.set_credentials(Some(credentials));
+        // A new registration, or the user trying again, starts the retries
+        // over. One in progress for the same registration carries on.
+        if replaced || self.reregistration.gave_up() {
+            self.reregistration.cancel();
+        }
         self.clear_alert();
+        self.update_status();
         self.agent.start();
         if replaced {
             self.agent.resend_all();

@@ -23,6 +23,34 @@ const REVOKE_AUTH: &str = "revokeExternalAuth";
 const BUS: &str = "externalBus";
 const PAGE: &str = "sanctum";
 
+/// The script world that holds the message handlers. Registered for every
+/// script, they could be called by embedded pages of other sites.
+const WORLD: &str = "sanctum";
+
+/// Passes messages from the top page to the handlers.
+const RELAY: &str = r#"addEventListener("sanctum-message", (event) => {
+  const { name, body } = JSON.parse(event.detail);
+  window.webkit.messageHandlers[name]?.postMessage(body);
+});"#;
+
+/// Stands in for the handlers in the top page, where the frontend looks for
+/// `window.webkit.messageHandlers`.
+fn handler_script() -> String {
+    format!(
+        r#"(() => {{
+  const messageHandlers = {{}};
+  for (const name of {}) {{
+    messageHandlers[name] = {{
+      postMessage: (body) => dispatchEvent(
+        new CustomEvent("sanctum-message", {{ detail: JSON.stringify({{ name, body }}) }})),
+    }};
+  }}
+  Object.defineProperty(window, "webkit", {{ value: {{ messageHandlers }} }});
+}})();"#,
+        json!([GET_AUTH, REVOKE_AUTH, BUS, PAGE])
+    )
+}
+
 const PAGE_SCRIPT: &str = include_str!("page.js");
 
 const HEADER_STYLE: &str = r#"(() => {
@@ -391,11 +419,29 @@ fn origin(uri: &str) -> Option<String> {
     Some(trust::host_key(&uri))
 }
 
+fn scheme(uri: &str) -> String {
+    glib::Uri::peek_scheme(uri)
+        .map(|scheme| scheme.to_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_web(uri: &str) -> bool {
+    matches!(scheme(uri).as_str(), "http" | "https")
+}
+
+/// Schemes WebKit does not load.
+fn opens_app(uri: &str) -> bool {
+    !matches!(
+        scheme(uri).as_str(),
+        "" | "http" | "https" | "about" | "blob" | "data" | "file" | "javascript" | "webkit"
+    )
+}
+
 impl DashboardView {
     pub fn new(app: &Application) -> Rc<Self> {
         let content = webkit::UserContentManager::new();
         for name in [GET_AUTH, REVOKE_AUTH, BUS, PAGE] {
-            content.register_script_message_handler(name, None);
+            content.register_script_message_handler(name, Some(WORLD));
         }
         let web = webkit::WebView::builder()
             .network_session(&network_session())
@@ -492,10 +538,12 @@ impl DashboardView {
         web.connect_load_changed({
             let weak = Rc::downgrade(&this);
             move |_, event| {
-                if event == webkit::LoadEvent::Started
+                // A link to another site starts loading before it is sent to
+                // the browser, so the start does not mean the page changed.
+                if event == webkit::LoadEvent::Committed
                     && let Some(this) = weak.upgrade()
                 {
-                    this.on_load_started();
+                    this.on_load_committed();
                 }
             }
         });
@@ -516,7 +564,11 @@ impl DashboardView {
                     return false;
                 }
                 if let Some(this) = weak.upgrade() {
-                    this.show_error(&format!("{uri}\n{}", error.message()));
+                    if this.is_external(uri) {
+                        launch(uri);
+                    } else {
+                        this.show_error(&format!("{uri}\n{}", error.message()));
+                    }
                 }
                 true
             }
@@ -539,6 +591,10 @@ impl DashboardView {
                 let Some(this) = weak.upgrade() else {
                     return false;
                 };
+                if this.is_external(uri) {
+                    launch(uri);
+                    return true;
+                }
                 let Ok(parsed) = glib::Uri::parse(uri, glib::UriFlags::NONE) else {
                     return false;
                 };
@@ -614,6 +670,15 @@ impl DashboardView {
                 &[],
             )
         };
+        content.add_script(&webkit::UserScript::for_world(
+            RELAY,
+            webkit::UserContentInjectedFrames::TopFrame,
+            webkit::UserScriptInjectionTime::Start,
+            WORLD,
+            &[],
+            &[],
+        ));
+        content.add_script(&script(&handler_script()));
         add_compatibility_scripts(content);
         content.add_script(&script(KEEP_EXTERNAL_AUTH));
         content.add_script(&script(&self.titlebar_script()));
@@ -921,7 +986,7 @@ impl DashboardView {
 
     /// A full load shows the frontend's launch screen until its toolbar is
     /// drawn again.
-    fn on_load_started(&self) {
+    fn on_load_committed(&self) {
         if let Some(f) = self.default_dashboard_handler.borrow().as_ref() {
             f(false);
         }
@@ -994,9 +1059,18 @@ impl DashboardView {
         }
     }
 
+    /// Drops the page, which `set_base` opens again at the same path.
+    pub fn unload(&self) {
+        if !self.is_open() || self.base.borrow().is_empty() {
+            return;
+        }
+        self.base.replace(String::new());
+        self.web.load_uri("about:blank");
+    }
+
     fn remember_path(&self, uri: &str) {
         let base = self.base.borrow();
-        if origin(uri) != origin(&base) {
+        if base.is_empty() || origin(uri) != origin(&base) {
             return;
         }
         if let Ok(parsed) = glib::Uri::parse(uri, glib::UriFlags::NONE) {
@@ -1025,24 +1099,47 @@ impl DashboardView {
         self.stack.set_visible_child_name("error");
     }
 
-    /// Pages on the server stay in the view; anything else opens in the
-    /// browser.
+    fn is_external(&self, uri: &str) -> bool {
+        is_web(uri) && origin(uri) != origin(&self.base.borrow())
+    }
+
+    /// Pages on the server stay in the view and links to other sites open in
+    /// the browser. Cards can embed other sites, and a request does not say
+    /// whether it is for one; the response does.
     fn decide(&self, decision: &webkit::PolicyDecision, kind: webkit::PolicyDecisionType) -> bool {
-        let Some(navigation) = decision.downcast_ref::<webkit::NavigationPolicyDecision>() else {
-            return false;
-        };
-        let Some(uri) = navigation
-            .navigation_action()
-            .and_then(|action| action.request())
-            .and_then(|request| request.uri())
+        if let Some(response) = decision.downcast_ref::<webkit::ResponsePolicyDecision>() {
+            let Some(uri) = response
+                .request()
+                .and_then(|request| request.uri())
+                .filter(|uri| response.is_main_frame_main_resource() && self.is_external(uri))
+            else {
+                return false;
+            };
+            decision.ignore();
+            launch(&uri);
+            return true;
+        }
+        let Some(action) = decision
+            .downcast_ref::<webkit::NavigationPolicyDecision>()
+            .and_then(|navigation| navigation.navigation_action())
         else {
             return false;
         };
-        let external = kind == webkit::PolicyDecisionType::NewWindowAction
-            || (uri.starts_with("http") && origin(&uri) != origin(&self.base.borrow()));
-        if external {
+        let Some(uri) = action.clone().request().and_then(|request| request.uri()) else {
+            return false;
+        };
+        if kind == webkit::PolicyDecisionType::NewWindowAction {
             decision.ignore();
             launch(&uri);
+            return true;
+        }
+        // Links such as mailto: and tel:. Embedded pages could otherwise open
+        // apps by themselves.
+        if opens_app(&uri) {
+            decision.ignore();
+            if action.clone().is_user_gesture() {
+                launch(&uri);
+            }
             return true;
         }
         false
@@ -1283,5 +1380,27 @@ mod tests {
             Some("externalAuthSetToken")
         );
         assert_eq!(identifier("alert(1)//"), None);
+    }
+
+    #[test]
+    fn sorts_schemes() {
+        assert!(is_web("https://example.com/"));
+        assert!(is_web("HTTP://example.com/"));
+        assert!(!is_web("httpx://example.com/"));
+        for uri in [
+            "mailto:a@example.com",
+            "tel:+15550100",
+            "homeassistant://navigate/x",
+        ] {
+            assert!(opens_app(uri), "{uri}");
+        }
+        for uri in [
+            "about:blank",
+            "about:srcdoc",
+            "blob:https://a/b",
+            "data:text/html,x",
+        ] {
+            assert!(!opens_app(uri), "{uri}");
+        }
     }
 }

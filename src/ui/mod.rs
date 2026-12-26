@@ -67,6 +67,7 @@ pub fn error_text(error: &ha::Error) -> String {
         ha::Error::NotConnected => gettext("Not connected to Home Assistant"),
         ha::Error::InvalidUrl(_) => gettext("Enter a valid server address"),
         ha::Error::UntrustedCertificate(_) => gettext("The server's certificate is not trusted"),
+        ha::Error::AwayFromHome => error.to_string(),
         ha::Error::RegistrationGone => gettext("This device was removed from Home Assistant"),
         ha::Error::Storage(detail) => {
             format!("{}\n{detail}", gettext("Could not access the keyring"))

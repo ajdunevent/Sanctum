@@ -22,5 +22,5 @@ pub mod webhook;
 pub use client::{Client, ConnectionState};
 pub use credentials::{Auth, Credentials};
 pub use error::{Error, Result};
-pub use http::get as http_get;
+pub use http::get_limited as http_get_limited;
 pub use server::ServerUrl;

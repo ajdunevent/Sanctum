@@ -6,7 +6,7 @@
 //! threads. Stopping the pipeline from its streaming thread deadlocks.
 
 use std::collections::HashMap;
-use std::os::fd::{IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 
 use futures_util::StreamExt;
 use gst::prelude::*;
@@ -104,53 +104,75 @@ pub async fn open() -> Result<Source, String> {
 }
 
 /// The preview goes to `preview`, a `gtk4paintablesink`, and greyscale
-/// frames for decoding to the `scan` appsink. Asking the camera for a
-/// modest size first keeps conversion cheap on a phone; some cameras offer
-/// nothing in that range, so the second attempt takes any size.
-fn description(source: &str, modest: bool) -> String {
-    let size = if modest {
-        " ! video/x-raw,width=[320,1280],height=[240,1280]"
-    } else {
-        ""
-    };
+/// frames for decoding to the `scan` appsink. The camera's formats are
+/// listed in order of preference, since a modest size keeps conversion
+/// cheap on a phone. Without a pixel aspect ratio, `pipewiresrc` can
+/// report a nonsense one that squashes the picture. Frames are scaled down
+/// to 640 pixels at most, never up.
+fn description(source: &str) -> String {
     format!(
-        "{source}{size} ! videoconvert ! videoscale ! \
-         video/x-raw,width=640,pixel-aspect-ratio=1/1 ! tee name=t \
-         t. ! queue leaky=downstream max-size-buffers=2 ! \
-         gtk4paintablesink name=preview \
-         t. ! queue leaky=downstream max-size-buffers=1 ! videoconvert ! \
-         video/x-raw,format=GRAY8 ! appsink name=scan max-buffers=1 drop=true sync=false"
+        "{source} ! capsfilter caps=\"\
+         video/x-raw,width=[320,1280],height=[240,1280],pixel-aspect-ratio=1/1;\
+         video/x-raw,pixel-aspect-ratio=1/1;video/x-raw\" ! \
+         videoconvert ! videocrop name=zoom ! tee name=t \
+         t. ! queue leaky=downstream max-size-buffers=2 ! videoscale ! \
+         video/x-raw,width=[1,640],pixel-aspect-ratio=1/1 ! gtk4paintablesink name=preview \
+         t. ! queue leaky=downstream max-size-buffers=1 ! videoconvert ! videoscale ! \
+         video/x-raw,format=GRAY8,width=[1,640],height=[1,640],pixel-aspect-ratio=1/1 ! \
+         appsink name=scan max-buffers=1 drop=true sync=false"
     )
+}
+
+/// The crop for showing the middle half of a frame at twice the size.
+/// Offsets stay even, since odd ones misalign the colour planes.
+fn zoom_margins(width: u32, height: u32) -> (i32, i32) {
+    ((width / 4) as i32 & !1, (height / 4) as i32 & !1)
+}
+
+/// Crops to the middle half of the picture. Phone cameras cannot focus up
+/// close, and the zoom lets a code fill the frame from a distance where
+/// they can. The frame size is known once the camera's format arrives.
+fn zoom_to_centre(crop: &gst::Element) {
+    let Some(pad) = crop.static_pad("sink") else {
+        return;
+    };
+    let crop = crop.downgrade();
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let (Some(crop), Some(gst::EventView::Caps(caps))) =
+            (crop.upgrade(), info.event().map(|event| event.view()))
+            && let Ok(video) = gst_video::VideoInfo::from_caps(caps.caps())
+        {
+            let (x, y) = zoom_margins(video.width(), video.height());
+            crop.set_properties(&[("left", &x), ("right", &x), ("top", &y), ("bottom", &y)]);
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
 /// Builds and starts the pipeline. Blocks while the camera starts, so it
 /// runs on a worker thread.
 pub fn start(source: Source) -> Result<gst::Pipeline, String> {
     gst::init().map_err(|err| err.to_string())?;
-    let mut last = String::new();
-    for modest in [true, false] {
-        let element = match &source {
-            // pipewiresrc takes the descriptor as a number, so each attempt
-            // gets a copy.
-            Source::Portal(fd) => format!(
-                "pipewiresrc fd={} always-copy=true",
-                fd.try_clone().map_err(|err| err.to_string())?.into_raw_fd()
-            ),
-            Source::Override(description) => description.clone(),
-        };
-        let pipeline = gst::parse::launch(&description(&element, modest))
-            .map_err(|err| err.to_string())?
-            .downcast::<gst::Pipeline>()
-            .map_err(|_| "unexpected pipeline type".to_owned())?;
-        if pipeline.set_state(gst::State::Playing).is_ok()
-            && pipeline.state(gst::ClockTime::from_seconds(10)).0.is_ok()
-        {
-            return Ok(pipeline);
-        }
-        last = "the camera could not be started".to_owned();
-        let _ = pipeline.set_state(gst::State::Null);
+    // pipewiresrc duplicates the descriptor, so `source` keeps ownership and
+    // closes it when this returns.
+    let element = match &source {
+        Source::Portal(fd) => format!("pipewiresrc fd={} always-copy=true", fd.as_raw_fd()),
+        Source::Override(description) => description.clone(),
+    };
+    let pipeline = gst::parse::launch(&description(&element))
+        .map_err(|err| err.to_string())?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "unexpected pipeline type".to_owned())?;
+    if let Some(crop) = pipeline.by_name("zoom") {
+        zoom_to_centre(&crop);
     }
-    Err(last)
+    if pipeline.set_state(gst::State::Playing).is_ok()
+        && pipeline.state(gst::ClockTime::from_seconds(10)).0.is_ok()
+    {
+        return Ok(pipeline);
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    Err("the camera could not be started".to_owned())
 }
 
 /// Stops the pipeline on a separate thread, since stopping waits for the
@@ -177,19 +199,14 @@ pub fn on_frames(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                let size = sample.caps().and_then(|caps| {
-                    let structure = caps.structure(0)?;
-                    Some((
-                        structure.get::<i32>("width").ok()?,
-                        structure.get::<i32>("height").ok()?,
-                    ))
-                });
-                if let (Some(buffer), Some((width, height))) = (sample.buffer(), size)
+                let info = sample
+                    .caps()
+                    .and_then(|caps| gst_video::VideoInfo::from_caps(caps).ok());
+                if let (Some(buffer), Some(info)) = (sample.buffer(), info)
                     && let Ok(map) = buffer.map_readable()
                 {
-                    let (width, height) = (width as u32, height as u32);
-                    // GStreamer pads greyscale rows to four bytes.
-                    let stride = width.div_ceil(4) * 4;
+                    let (width, height) = (info.width(), info.height());
+                    let stride = info.stride()[0].unsigned_abs();
                     let data = map.as_slice();
                     if stride == width {
                         on_frame(data, width, height);
@@ -197,7 +214,7 @@ pub fn on_frames(
                         let packed: Vec<u8> = data
                             .chunks(stride as usize)
                             .take(height as usize)
-                            .flat_map(|row| &row[..width as usize])
+                            .flat_map(|row| &row[..(width as usize).min(row.len())])
                             .copied()
                             .collect();
                         on_frame(&packed, width, height);
@@ -237,7 +254,15 @@ mod tests {
 
     #[test]
     fn describes_pipelines() {
-        assert!(description("pipewiresrc fd=7", true).starts_with("pipewiresrc fd=7 ! "));
-        assert!(!description("pipewiresrc", false).contains("width=[320"));
+        let pipeline = description("pipewiresrc fd=7");
+        assert!(pipeline.starts_with("pipewiresrc fd=7 ! "));
+        assert!(pipeline.contains("width=[320,1280],height=[240,1280],pixel-aspect-ratio=1/1;"));
+        assert!(pipeline.contains("videocrop name=zoom ! tee"));
+    }
+
+    #[test]
+    fn zooms_to_the_middle_half() {
+        assert_eq!(zoom_margins(1280, 720), (320, 180));
+        assert_eq!(zoom_margins(1278, 718), (318, 178));
     }
 }

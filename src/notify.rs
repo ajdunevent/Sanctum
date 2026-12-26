@@ -384,10 +384,8 @@ impl Notifier {
         } else {
             None
         };
-        match ha::http_get(&url, token.as_deref()).await {
-            Ok(response) if response.is_success() && response.body.len() <= MAX_IMAGE_BYTES => {
-                Some(response.body)
-            }
+        match ha::http_get_limited(&url, token.as_deref(), MAX_IMAGE_BYTES).await {
+            Ok(response) if response.is_success() => Some(response.body),
             Ok(response) => {
                 log::info!("Notification image skipped: HTTP {}", response.status);
                 None

@@ -10,7 +10,7 @@ use super::server::ServerUrl;
 /// Registers the signed-in device again, at the address in use.
 pub async fn register_device(client: &Client, device_name: &str) -> Result<Registration> {
     let credentials = client.credentials().ok_or(Error::NotConnected)?;
-    let base = ServerUrl::parse(&client.active_url()).unwrap_or(credentials.server);
+    let base = ServerUrl::parse(&client.active_url()).map_err(|_| Error::NotConnected)?;
     let token = client.fresh_access_token().await?;
     let device = DeviceInfo::detect(device_name);
     register(&base, &token, &credentials.device_id, &device).await

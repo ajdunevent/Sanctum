@@ -92,6 +92,95 @@ fn decode_turns(
     None
 }
 
+/// Doubles a frame's width and height.
+fn enlarge(luma: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = Vec::with_capacity(4 * w * h);
+    for y in 0..2 * h {
+        let row = &luma[y / 2 * w..][..w];
+        let below = &luma[y.div_ceil(2).min(h - 1) * w..][..w];
+        for x in 0..2 * w {
+            let next = x.div_ceil(2).min(w - 1);
+            let x = x / 2;
+            let sum = u16::from(row[x])
+                + u16::from(row[next])
+                + u16::from(below[x])
+                + u16::from(below[next]);
+            out.push((sum / 4) as u8);
+        }
+    }
+    out
+}
+
+/// Exaggerates each pixel's difference from its surroundings, which
+/// recovers bars and modules that an out-of-focus camera has smeared.
+fn sharpen(luma: &[u8], width: u32, height: u32) -> Vec<u8> {
+    const RADIUS: usize = 5;
+    const STRENGTH: i32 = 3;
+    const AREA: i32 = ((2 * RADIUS + 1) * (2 * RADIUS + 1)) as i32;
+
+    let (w, h) = (width as usize, height as usize);
+    let mut out = luma.to_vec();
+    if w <= 2 * RADIUS || h <= 2 * RADIUS {
+        return out;
+    }
+    let mut columns = vec![0i32; w];
+    for row in luma.chunks_exact(w).take(2 * RADIUS) {
+        for (column, &pixel) in columns.iter_mut().zip(row) {
+            *column += i32::from(pixel);
+        }
+    }
+    for y in RADIUS..h - RADIUS {
+        let entering = &luma[(y + RADIUS) * w..][..w];
+        for (column, &pixel) in columns.iter_mut().zip(entering) {
+            *column += i32::from(pixel);
+        }
+        let mut sum: i32 = columns[..2 * RADIUS].iter().sum();
+        for x in RADIUS..w - RADIUS {
+            sum += columns[x + RADIUS];
+            let pixel = i32::from(luma[y * w + x]);
+            out[y * w + x] = (pixel + STRENGTH * (pixel - sum / AREA)).clamp(0, 255) as u8;
+            sum -= columns[x - RADIUS];
+        }
+        let leaving = &luma[(y - RADIUS) * w..][..w];
+        for (column, &pixel) in columns.iter_mut().zip(leaving) {
+            *column -= i32::from(pixel);
+        }
+    }
+    out
+}
+
+/// Finds a code in the greyscale frames of the live camera. Every other
+/// frame is enlarged and sharpened first, for codes too small or blurred to
+/// read otherwise.
+#[derive(Default)]
+struct FrameScanner {
+    enlarge: bool,
+    unconfirmed: Option<(String, &'static str)>,
+}
+
+impl FrameScanner {
+    /// `luma` holds `width` bytes per row. Two turns cover QR codes and
+    /// barcodes held either way across.
+    fn scan(&mut self, luma: &[u8], width: u32, height: u32) -> Option<(String, &'static str)> {
+        let found = if self.enlarge {
+            let (w, h) = (2 * width, 2 * height);
+            decode_turns(&sharpen(&enlarge(luma, width, height), w, h), w, h, 2)
+        } else {
+            decode_turns(luma, width, height, 2)
+        };
+        self.enlarge = !self.enlarge;
+        let found = found?;
+        // A blurred code can misread as a different, valid one, so a code
+        // counts once two reads in a row agree.
+        if self.unconfirmed.as_ref() != Some(&found) {
+            self.unconfirmed = Some(found);
+            return None;
+        }
+        Some(found)
+    }
+}
+
 /// Averages blocks of pixels so the long side is at most `limit`.
 fn shrink(luma: &[u8], width: u32, height: u32, limit: u32) -> (Vec<u8>, u32, u32) {
     let factor = width.max(height).div_ceil(limit).max(1);
@@ -392,13 +481,16 @@ impl Scanner {
         let (sender, mut found) = futures_channel::mpsc::unbounded();
         let waiting = self.waiting.clone();
         let sent = self.sent.clone();
+        let scanner = Mutex::new(FrameScanner::default());
         let attached = camera::on_frames(&pipeline, move |frame, width, height| {
             if waiting.load(Ordering::SeqCst) {
                 return;
             }
-            // Live frames try two turns only, which covers QR codes and
-            // barcodes held either way across.
-            let Some((raw, format)) = decode_turns(frame, width, height, 2) else {
+            let Some((raw, format)) = scanner
+                .lock()
+                .ok()
+                .and_then(|mut scanner| scanner.scan(frame, width, height))
+            else {
                 return;
             };
             if sent
@@ -550,6 +642,74 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WIDTH: u32 = 640;
+    const HEIGHT: u32 = 480;
+
+    /// A light frame with a dark QR code in the middle, `scale` pixels per
+    /// module.
+    fn frame(value: &str, scale: u32) -> Vec<u8> {
+        use rxing::Writer;
+        let matrix = rxing::MultiFormatWriter
+            .encode(value, &BarcodeFormat::QR_CODE, 1, 1)
+            .unwrap();
+        let size = matrix.width() * scale;
+        let (left, top) = ((WIDTH - size) / 2, (HEIGHT - size) / 2);
+        let mut data = vec![230u8; (WIDTH * HEIGHT) as usize];
+        for y in 0..size {
+            for x in 0..size {
+                if matrix.get(x / scale, y / scale) {
+                    data[((top + y) * WIDTH + left + x) as usize] = 25;
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn codes_need_two_matching_reads() {
+        let first = frame("MT:Y.K9042C00KA0648G00", 4);
+        let second = frame("MT:-24J0AFN00KA0648G00", 4);
+        let mut scanner = FrameScanner::default();
+        assert_eq!(scanner.scan(&first, WIDTH, HEIGHT), None);
+        scanner.enlarge = false;
+        assert_eq!(scanner.scan(&second, WIDTH, HEIGHT), None);
+        scanner.enlarge = false;
+        assert_eq!(
+            scanner
+                .scan(&second, WIDTH, HEIGHT)
+                .map(|(raw, _)| raw)
+                .as_deref(),
+            Some("MT:-24J0AFN00KA0648G00")
+        );
+    }
+
+    #[test]
+    fn enlarged_pass_reads_small_codes() {
+        let data = frame("MT:Y.K9042C00KA0648G00", 2);
+        let mut scanner = FrameScanner {
+            enlarge: true,
+            ..Default::default()
+        };
+        assert_eq!(scanner.scan(&data, WIDTH, HEIGHT), None);
+        scanner.enlarge = true;
+        assert_eq!(
+            scanner.scan(&data, WIDTH, HEIGHT),
+            Some(("MT:Y.K9042C00KA0648G00".to_owned(), "qr_code"))
+        );
+    }
+
+    #[test]
+    fn enlarges_and_sharpens() {
+        assert_eq!(
+            enlarge(&[0, 100, 200, 100], 2, 2),
+            vec![
+                0, 50, 100, 100, 100, 100, 100, 100, 200, 150, 100, 100, 200, 150, 100, 100
+            ]
+        );
+        let flat = vec![120u8; 20 * 20];
+        assert_eq!(sharpen(&flat, 20, 20), flat);
+    }
 
     #[test]
     fn rotates_and_shrinks() {

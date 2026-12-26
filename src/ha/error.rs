@@ -26,6 +26,8 @@ pub enum Error {
     UntrustedCertificate(Box<CertificateInfo>),
     /// The device was deleted in Home Assistant, so the webhook no longer exists.
     RegistrationGone,
+    /// Away from the home networks with only a private http address to use.
+    AwayFromHome,
 }
 
 impl fmt::Display for Error {
@@ -39,6 +41,9 @@ impl fmt::Display for Error {
             Self::NotConnected => write!(f, "not connected"),
             Self::InvalidUrl(msg) => write!(f, "invalid address: {msg}"),
             Self::Storage(msg) => write!(f, "keyring error: {msg}"),
+            Self::AwayFromHome => f.write_str(&gettextrs::gettext(
+                "This is not one of your home networks, and no external address is set. Add the network, a VPN or an external address in Settings.",
+            )),
             Self::RegistrationGone => write!(f, "device registration was deleted"),
             Self::UntrustedCertificate(info) => {
                 write!(

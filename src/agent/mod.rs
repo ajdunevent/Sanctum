@@ -7,6 +7,7 @@ pub mod dbus;
 pub mod location;
 mod mobile;
 pub(crate) mod network;
+mod route;
 pub mod sensor;
 pub mod system;
 
@@ -99,8 +100,9 @@ mod imp {
         pub(super) readings: RefCell<HashMap<&'static str, Reading>>,
         /// Last value Home Assistant accepted per sensor, for change detection.
         pub(super) sent: RefCell<HashMap<&'static str, Reading>>,
-        /// Registered on the current connection; cleared on every reconnect so
-        /// the latest values are re-sent.
+        /// Registered with the current webhook since this process started. Home
+        /// Assistant reports any it has lost since, and those are registered
+        /// again.
         pub(super) registered: RefCell<HashSet<&'static str>>,
         pub(super) dirty: RefCell<HashSet<&'static str>>,
         pub(super) flush_source: RefCell<Option<glib::SourceId>>,
@@ -315,6 +317,7 @@ impl Agent {
         if imp.started.replace(true) {
             if imp.paused.replace(false) {
                 self.schedule_poll();
+                self.refresh_all();
                 self.on_connection(self.client().state());
                 self.watch_audio();
             }
@@ -573,6 +576,9 @@ impl Agent {
     /// Re-reads one source shortly, folding bursts of signals into one read.
     fn refresh(&self, source: Source) {
         let imp = self.imp();
+        if imp.paused.get() {
+            return;
+        }
         if let Some(pending) = imp.refresh_sources.borrow_mut().remove(&source) {
             pending.remove();
         }
@@ -598,7 +604,10 @@ impl Agent {
                 battery::read(upower).await
             }
             Source::Network => match &system {
-                Some(system) => network::read(system).await,
+                Some(system) => {
+                    let server = ha::ServerUrl::parse(&self.client().active_url()).ok();
+                    network::read(system, server.as_ref()).await
+                }
                 None => Vec::new(),
             },
             Source::Mobile => match &system {
@@ -717,8 +726,11 @@ impl Agent {
         if state != ConnectionState::Connected || self.imp().paused.get() {
             return;
         }
+        // The server's address is known now, which decides the connection the
+        // network sensors describe.
+        self.refresh(Source::Network);
+        // Every value is sent, since Home Assistant may have restarted.
         let imp = self.imp();
-        imp.registered.borrow_mut().clear();
         let ids: Vec<&'static str> = imp.readings.borrow().keys().copied().collect();
         imp.dirty.borrow_mut().extend(ids);
         self.schedule_flush();
@@ -840,6 +852,7 @@ impl Agent {
     pub fn resend_all(&self) {
         let imp = self.imp();
         imp.registered.borrow_mut().clear();
+        imp.sent.borrow_mut().clear();
         let ids: Vec<&'static str> = imp.readings.borrow().keys().copied().collect();
         imp.dirty.borrow_mut().extend(ids);
         self.schedule_flush();
@@ -872,6 +885,9 @@ impl Agent {
             source.remove();
         }
         if let Some(source) = imp.flush_source.take() {
+            source.remove();
+        }
+        for (_, source) in imp.refresh_sources.take() {
             source.remove();
         }
         self.stop_audio_watch();

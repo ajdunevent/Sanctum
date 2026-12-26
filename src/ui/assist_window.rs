@@ -15,6 +15,7 @@ use crate::voice;
 /// The server ends listening when it hears the end of speech; this caps a
 /// turn where it never does, such as in a noisy room.
 const MAX_LISTEN_SECONDS: u32 = 15;
+const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 
 const CONVERSATION_KEY: &str = "assist-conversation-mode";
 
@@ -919,7 +920,7 @@ impl AssistWindow {
             } else {
                 url
             };
-            let response = ha::http_get(&full, None).await;
+            let response = ha::http_get_limited(&full, None, MAX_REPLY_BYTES).await;
             let Some(shown) = window.upgrade() else {
                 return;
             };

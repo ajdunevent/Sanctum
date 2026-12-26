@@ -141,7 +141,9 @@ pub fn build(entity: &Entity) -> gtk::Widget {
             .attribute_str("temperature_unit")
             .unwrap_or_else(|| "°".into());
         let reading = entity.attribute_f64("current_temperature");
-        current.set_subtitle(&reading.map(|t| format!("{t}{unit}")).unwrap_or_default());
+        current.set_subtitle(&glib::markup_escape_text(
+            &reading.map(|t| format!("{t}{unit}")).unwrap_or_default(),
+        ));
         current.set_visible(reading.is_some());
         if let Some(stepper) = &target {
             stepper.set(entity.attribute_f64("temperature"));

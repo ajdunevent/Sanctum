@@ -19,6 +19,11 @@ use super::trust::{self, CertificateInfo};
 /// Seconds between reconnect attempts; the last value repeats.
 const BACKOFF: [u32; 7] = [1, 2, 4, 8, 15, 30, 60];
 const KEEPALIVE_SECONDS: u32 = 30;
+/// A connection cut off without a close, as when leaving Wi-Fi range, is
+/// otherwise noticed only once TCP gives up, many minutes later.
+const PONG_TIMEOUT_SECONDS: u32 = 20;
+/// How long the server may take to finish the auth phase.
+const AUTH_TIMEOUT_SECONDS: u32 = 30;
 /// Network changes arrive in bursts while an interface settles.
 const RECHECK_DELAY_SECONDS: u32 = 2;
 /// Full entity state dumps exceed libsoup's 128 KiB default.
@@ -93,6 +98,13 @@ mod imp {
         pub(super) attempt: Cell<u32>,
         /// Bumped on every connect and disconnect so callbacks from an older socket are ignored.
         pub(super) generation: Cell<u64>,
+        /// Bumped by `set_credentials`, so a token refresh that finishes after
+        /// a sign-out does not bring the old credentials back.
+        pub(super) sign_in: Cell<u64>,
+        /// Set by `sign_out`. The service also drops its credentials when it
+        /// stops, which must leave the keyring alone.
+        pub(super) signed_out: Cell<bool>,
+        pub(super) auth_timeout: RefCell<Option<glib::SourceId>>,
         pub(super) refresh_tried: Cell<bool>,
         pub(super) network_handler: RefCell<Option<glib::SignalHandlerId>>,
         pub(super) endpoints: RefCell<Endpoints>,
@@ -160,10 +172,17 @@ impl Client {
     pub fn set_credentials(&self, credentials: Option<Credentials>) {
         self.stop();
         let has_credentials = credentials.is_some();
+        self.imp().sign_in.set(self.imp().sign_in.get() + 1);
+        self.imp().signed_out.set(false);
         self.imp().credentials.replace(credentials);
         if has_credentials {
             self.reconnect();
         }
+    }
+
+    pub fn sign_out(&self) {
+        self.set_credentials(None);
+        self.imp().signed_out.set(true);
     }
 
     pub fn connect_credentials_changed<F: Fn(&Self) + 'static>(
@@ -187,12 +206,21 @@ impl Client {
         }
     }
 
-    async fn choose_server(&self, credentials: &Credentials) -> ServerUrl {
-        let ssids = endpoints::current_networks().await.names;
+    pub async fn choose_server(&self, credentials: &Credentials) -> Option<ServerUrl> {
+        let networks = endpoints::current_networks().await;
         self.imp()
             .endpoints
             .borrow()
-            .choose(&credentials.server, &ssids)
+            .choose(&credentials.server, &networks)
+    }
+
+    fn set_active_url(&self, url: &str) {
+        self.imp().active_url.replace(url.to_owned());
+        self.notify_active_url();
+    }
+
+    fn active_server(&self) -> Result<ServerUrl> {
+        ServerUrl::parse(&self.active_url()).map_err(|_| Error::NotConnected)
     }
 
     /// Reconnects when the network change calls for a different address, or when disconnected.
@@ -222,9 +250,13 @@ impl Client {
         match self.state() {
             ConnectionState::Disconnected => self.reconnect(),
             ConnectionState::Connected | ConnectionState::Connecting => {
-                let chosen = self.choose_server(&credentials).await;
-                if chosen.as_str() != self.imp().active_url.borrow().as_str() {
-                    log::info!("Network changed; switching to {chosen}");
+                let chosen = self
+                    .choose_server(&credentials)
+                    .await
+                    .map(|server| server.to_string())
+                    .unwrap_or_default();
+                if chosen != self.active_url() {
+                    log::info!("Network changed; switching to {chosen:?}");
                     self.reconnect();
                 }
             }
@@ -339,6 +371,9 @@ impl Client {
         if let Some(source) = imp.retry_source.take() {
             source.remove();
         }
+        if let Some(source) = imp.auth_timeout.take() {
+            source.remove();
+        }
         if let Some(connection) = imp.connection.take() {
             if connection.state() == soup::WebsocketState::Open {
                 connection.close(1000, None);
@@ -372,14 +407,20 @@ impl Client {
         if imp.generation.get() != generation {
             return;
         }
-        imp.active_url.replace(server.to_string());
-        self.notify_active_url();
+        let Some(server) = server else {
+            // Cleared so nothing else, such as the page, uses the address.
+            self.set_active_url("");
+            self.fail(generation, Error::AwayFromHome);
+            return;
+        };
+        self.set_active_url(server.as_str());
 
         if credentials.auth.needs_refresh(auth::now()) {
+            let sign_in = imp.sign_in.get();
             match auth::refresh(&server, &credentials.auth).await {
                 Ok(refreshed) => {
                     credentials.auth = refreshed.clone();
-                    self.store_auth(refreshed).await;
+                    self.store_auth(sign_in, refreshed).await;
                 }
                 Err(err) => {
                     self.fail(generation, err);
@@ -415,6 +456,7 @@ impl Client {
 
         connection.set_max_incoming_payload_size(MAX_PAYLOAD_BYTES);
         connection.set_keepalive_interval(KEEPALIVE_SECONDS);
+        connection.set_keepalive_pong_timeout(PONG_TIMEOUT_SECONDS);
         connection.connect_message(glib::clone!(
             #[weak(rename_to = obj)]
             self,
@@ -440,6 +482,21 @@ impl Client {
         ));
         imp.phase.set(Phase::AwaitingAuthRequired);
         imp.connection.replace(Some(connection));
+        let timeout = glib::timeout_add_seconds_local_once(
+            AUTH_TIMEOUT_SECONDS,
+            glib::clone!(
+                #[weak(rename_to = obj)]
+                self,
+                move || {
+                    obj.imp().auth_timeout.take();
+                    obj.fail(
+                        generation,
+                        Error::Network("the server did not answer".into()),
+                    );
+                }
+            ),
+        );
+        imp.auth_timeout.replace(Some(timeout));
     }
 
     fn handle_text(&self, generation: u64, bytes: &glib::Bytes) {
@@ -447,16 +504,16 @@ impl Client {
         if imp.generation.get() != generation {
             return;
         }
-        let message: Value = match serde_json::from_slice(bytes) {
+        let mut message: Value = match serde_json::from_slice(bytes) {
             Ok(message) => message,
             Err(err) => {
                 log::warn!("Ignoring malformed message: {err}");
                 return;
             }
         };
-        let kind = message["type"].as_str().unwrap_or_default();
+        let kind = message["type"].as_str().unwrap_or_default().to_owned();
 
-        match (imp.phase.get(), kind) {
+        match (imp.phase.get(), kind.as_str()) {
             (Phase::AwaitingAuthRequired, "auth_required") => {
                 let Some(token) = self.credentials().map(|c| c.auth.access_token().to_owned())
                 else {
@@ -469,6 +526,9 @@ impl Client {
                 imp.phase.set(Phase::AwaitingAuthResult);
             }
             (Phase::AwaitingAuthResult, "auth_ok") => {
+                if let Some(source) = imp.auth_timeout.take() {
+                    source.remove();
+                }
                 imp.phase.set(Phase::Ready);
                 imp.attempt.set(0);
                 imp.refresh_tried.set(false);
@@ -489,15 +549,15 @@ impl Client {
                     .to_owned();
                 self.fail(generation, Error::Auth(reason));
             }
-            (Phase::Ready, "result") => self.handle_result(&message),
+            (Phase::Ready, "result") => self.handle_result(message),
             (Phase::Ready, "event") => {
                 if let Some(id) = message["id"].as_u64() {
                     if let Some(sender) = imp.subscriptions.borrow().get(&id) {
-                        let _ = sender.unbounded_send(message["event"].clone());
+                        let _ = sender.unbounded_send(message["event"].take());
                     }
                 }
             }
-            (Phase::Ready, "pong") => self.handle_result(&json!({
+            (Phase::Ready, "pong") => self.handle_result(json!({
                 "id": message["id"],
                 "success": true,
                 "result": null,
@@ -506,7 +566,7 @@ impl Client {
         }
     }
 
-    fn handle_result(&self, message: &Value) {
+    fn handle_result(&self, mut message: Value) {
         let Some(id) = message["id"].as_u64() else {
             return;
         };
@@ -514,7 +574,7 @@ impl Client {
             return;
         };
         let outcome = if message["success"].as_bool() == Some(true) {
-            Ok(message["result"].clone())
+            Ok(message["result"].take())
         } else {
             self.imp().subscriptions.borrow_mut().remove(&id);
             Err(Error::Command {
@@ -592,11 +652,13 @@ impl Client {
                 let Some(credentials) = obj.credentials() else {
                     return;
                 };
-                let server = ServerUrl::parse(&obj.active_url())
-                    .unwrap_or_else(|_| credentials.server.clone());
+                let Ok(server) = obj.active_server() else {
+                    return;
+                };
+                let sign_in = obj.imp().sign_in.get();
                 match auth::refresh(&server, &credentials.auth).await {
                     Ok(refreshed) => {
-                        obj.store_auth(refreshed).await;
+                        obj.store_auth(sign_in, refreshed).await;
                         if obj.imp().generation.get() == generation {
                             obj.connect_inner(generation).await;
                         }
@@ -620,10 +682,10 @@ impl Client {
             .auth
             .needs_refresh(glib::real_time() / 1_000_000)
         {
-            let server =
-                ServerUrl::parse(&self.active_url()).unwrap_or_else(|_| credentials.server.clone());
+            let server = self.active_server()?;
+            let sign_in = self.imp().sign_in.get();
             credentials.auth = auth::refresh(&server, &credentials.auth).await?;
-            self.store_auth(credentials.auth.clone()).await;
+            self.store_auth(sign_in, credentials.auth.clone()).await;
         }
         let now = glib::real_time() / 1_000_000;
         Ok((
@@ -651,9 +713,13 @@ impl Client {
         let Some(mut current) = self.credentials() else {
             return;
         };
+        let sign_in = self.imp().sign_in.get();
         let Ok(Some(stored)) = credentials::load(&current.server).await else {
             return;
         };
+        if self.imp().sign_in.get() != sign_in {
+            return;
+        }
         if stored.registration != current.registration {
             current.registration = stored.registration;
             self.imp().credentials.replace(Some(current));
@@ -664,26 +730,57 @@ impl Client {
     /// Saves a refreshed token over the stored credentials, whose registration
     /// may be newer than this process's copy: the window app and the service
     /// both refresh tokens, and only the service registers again on its own.
-    async fn store_auth(&self, auth: credentials::Auth) {
-        let Some(mut current) = self.credentials() else {
+    ///
+    /// `sign_in` is the counter from before the refresh. A keyring without the
+    /// credentials means the other process signed out, so none are written.
+    async fn store_auth(&self, sign_in: u64, auth: credentials::Auth) {
+        let imp = self.imp();
+        let Some(mut current) = self.credentials().filter(|_| imp.sign_in.get() == sign_in) else {
             return;
         };
         current.auth = auth;
-        let mut stored = match credentials::load(&current.server).await {
-            Ok(Some(stored)) => stored,
-            _ => current.clone(),
-        };
-        stored.auth = current.auth.clone();
-        if let Err(err) = credentials::store(&stored).await {
-            log::warn!("Could not save refreshed credentials: {err}");
+        match credentials::load(&current.server).await {
+            Ok(Some(mut stored)) if imp.sign_in.get() == sign_in => {
+                stored.auth = current.auth.clone();
+                self.write_credentials(sign_in, &stored).await;
+            }
+            Ok(_) => log::info!("Refreshed token not saved: signed out meanwhile"),
+            Err(err) => log::warn!("Could not save refreshed credentials: {err}"),
         }
-        self.imp().credentials.replace(Some(current));
-        self.emit_by_name::<()>("credentials-changed", &[]);
+        self.keep_credentials(sign_in, current);
     }
 
     async fn store_credentials(&self, credentials: Credentials) {
-        if let Err(err) = credentials::store(&credentials).await {
-            log::warn!("Could not save refreshed credentials: {err}");
+        let sign_in = self.imp().sign_in.get();
+        self.write_credentials(sign_in, &credentials).await;
+        self.keep_credentials(sign_in, credentials);
+    }
+
+    /// A sign-out during the write can clear the keyring first, so the entry
+    /// is removed again. A new sign-in to the same server owns the entry.
+    async fn write_credentials(&self, sign_in: u64, credentials: &Credentials) {
+        if let Err(err) = credentials::store(credentials).await {
+            log::warn!("Could not save credentials: {err}");
+        }
+        if self.imp().sign_in.get() == sign_in {
+            return;
+        }
+        let current = self.credentials();
+        let result = match &current {
+            Some(current) if current.server == credentials.server => {
+                credentials::store(current).await
+            }
+            None if self.imp().signed_out.get() => credentials::clear(&credentials.server).await,
+            _ => return,
+        };
+        if let Err(err) = result {
+            log::warn!("Could not restore the keyring: {err}");
+        }
+    }
+
+    fn keep_credentials(&self, sign_in: u64, credentials: Credentials) {
+        if self.imp().sign_in.get() != sign_in {
+            return;
         }
         self.imp().credentials.replace(Some(credentials));
         self.emit_by_name::<()>("credentials-changed", &[]);

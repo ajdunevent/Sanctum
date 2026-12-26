@@ -64,6 +64,36 @@ async fn send(message: soup::Message) -> Result<Response> {
     })
 }
 
+/// Fails once the body is longer than `limit` bytes, without reading the rest.
+pub async fn get_limited(url: &str, bearer: Option<&str>, limit: usize) -> Result<Response> {
+    let message = new_message("GET", url)?;
+    if let Some(token) = bearer {
+        set_bearer(&message, token);
+    }
+    super::trust::install(&message);
+    let stream = session()
+        .send_future(&message, glib::Priority::DEFAULT)
+        .await
+        .map_err(|err| Error::from_transport(err, message.uri()))?;
+    let mut body = Vec::new();
+    loop {
+        let chunk = stream
+            .read_bytes_future(64 * 1024, glib::Priority::DEFAULT)
+            .await?;
+        if chunk.is_empty() {
+            break;
+        }
+        if body.len() + chunk.len() > limit {
+            return Err(Error::Protocol(format!("larger than {limit} bytes")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Response {
+        status: message.status().into_glib() as u32,
+        body: glib::Bytes::from_owned(body),
+    })
+}
+
 fn new_message(method: &str, url: &str) -> Result<soup::Message> {
     soup::Message::new(method, url).map_err(|_| Error::InvalidUrl(url.to_owned()))
 }

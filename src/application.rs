@@ -3,6 +3,8 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
+use futures_channel::oneshot;
+use futures_util::future::select;
 use gettextrs::gettext;
 use gtk::{gdk, gio, glib};
 
@@ -14,6 +16,11 @@ use crate::server_settings::ServerSettings;
 use crate::service::{REGISTRATION_NOTIFICATION, window_action};
 use crate::service_link::ServiceLink;
 use crate::ui::{AssistWindow, PreferencesDialog, Window};
+
+/// Seconds between attempts to read the keyring; the last value repeats.
+const KEYRING_RETRY_SECONDS: [u32; 5] = [1, 2, 5, 10, 30];
+/// Attempts before the window says that the keyring cannot be read.
+const KEYRING_QUIET_ATTEMPTS: usize = 2;
 
 mod imp {
     use super::*;
@@ -34,6 +41,9 @@ mod imp {
         pub started: Cell<bool>,
         /// True while stored credentials are being read at startup.
         pub loading: Cell<bool>,
+        pub keyring_error: RefCell<Option<ha::Error>>,
+        /// Ends the wait before the next attempt to read the keyring.
+        pub keyring_retry: RefCell<Option<oneshot::Sender<()>>>,
     }
 
     impl Default for Application {
@@ -61,6 +71,8 @@ mod imp {
                 unload_timer: Default::default(),
                 started: Default::default(),
                 loading: Default::default(),
+                keyring_error: Default::default(),
+                keyring_retry: Default::default(),
             }
         }
     }
@@ -400,25 +412,82 @@ impl Application {
         glib::spawn_future_local(glib::clone!(
             #[weak(rename_to = app)]
             self,
-            async move {
-                let result = ha::credentials::load(&server).await;
-                app.imp().loading.set(false);
-                match result {
-                    Ok(Some(credentials)) => app.connect_with(credentials),
-                    Ok(None) => {
-                        log::warn!("No stored credentials for {server}");
-                        app.forget_server();
+            async move { app.load_credentials(server).await }
+        ));
+    }
+
+    /// The keyring can be unreadable for a while, such as before it is
+    /// unlocked, so the sign-in is kept and the read repeated.
+    async fn load_credentials(&self, server: ha::ServerUrl) {
+        let imp = self.imp();
+        let mut attempt = 0;
+        loop {
+            let result = ha::credentials::load(&server).await;
+            // Signed out, or in to another server, while waiting.
+            if self.server().string("url") != server.as_str()
+                || self.client().credentials().is_some()
+            {
+                break;
+            }
+            match result {
+                Ok(Some(credentials)) => {
+                    let companion = credentials.registration.is_some();
+                    self.connect_with(credentials);
+                    if attempt > 0 && companion {
+                        // The service stops when it cannot read the keyring.
+                        self.service().reload();
                     }
-                    Err(err) => {
-                        log::warn!("Could not read credentials: {err}");
-                        app.forget_server();
-                    }
+                    break;
                 }
-                if let Some(window) = app.imp().window.upgrade() {
-                    window.update_page();
+                Err(err @ ha::Error::Storage(_)) => {
+                    log::warn!("Could not read credentials, trying again: {err}");
+                    imp.keyring_error.replace(Some(err));
+                }
+                Ok(None) => {
+                    log::warn!("No stored credentials for {server}");
+                    self.forget_server();
+                    break;
+                }
+                Err(err) => {
+                    log::warn!("Stored credentials are not usable: {err}");
+                    self.forget_server();
+                    break;
                 }
             }
-        ));
+            if attempt >= KEYRING_QUIET_ATTEMPTS {
+                imp.loading.set(false);
+                self.update_window_page();
+            }
+            let (retry, retried) = oneshot::channel::<()>();
+            imp.keyring_retry.replace(Some(retry));
+            let delay = KEYRING_RETRY_SECONDS[attempt.min(KEYRING_RETRY_SECONDS.len() - 1)];
+            select(Box::pin(glib::timeout_future_seconds(delay)), retried).await;
+            attempt += 1;
+        }
+        imp.keyring_retry.take();
+        imp.keyring_error.take();
+        imp.loading.set(false);
+        self.update_window_page();
+    }
+
+    /// Set while the stored sign-in cannot be read.
+    pub fn keyring_error(&self) -> Option<ha::Error> {
+        self.imp().keyring_error.borrow().clone()
+    }
+
+    fn reconnect(&self) {
+        match self.imp().keyring_retry.take() {
+            Some(retry) => {
+                let _ = retry.send(());
+            }
+            None => self.client().reconnect(),
+        }
+    }
+
+    fn update_window_page(&self) {
+        if let Some(window) = self.imp().window.upgrade() {
+            window.update_page();
+        }
     }
 
     fn forget_server(&self) {
@@ -565,16 +634,51 @@ impl Application {
 
     pub async fn sign_out(&self) {
         let client = self.client();
-        if let Some(credentials) = client.credentials() {
-            client.set_credentials(None);
-            ha::auth::revoke(&credentials.server, &credentials.auth).await;
-            if let Err(err) = ha::credentials::clear(&credentials.server).await {
-                log::warn!("Could not remove stored credentials: {err}");
-            }
+        let credentials = client.credentials();
+        let stored = credentials
+            .as_ref()
+            .map(|credentials| credentials.server.clone())
+            .or_else(|| ha::ServerUrl::parse(&self.server().string("url")).ok());
+        // Chosen first, since the settings it depends on are cleared below.
+        let address = match &credentials {
+            Some(credentials) => client.choose_server(credentials).await,
+            None => None,
+        };
+        client.sign_out();
+        if let Some(server) = &stored
+            && let Err(err) = ha::credentials::clear(server).await
+        {
+            log::warn!("Could not remove stored credentials: {err}");
         }
         self.forget_server();
         self.withdraw_notification(REGISTRATION_NOTIFICATION);
         self.service().reload();
+        if let Some(credentials) = credentials {
+            self.end_session(address, credentials.auth);
+        }
+    }
+
+    /// Runs after the sign-out, which an unreachable server would otherwise
+    /// hold up until the request times out.
+    fn end_session(&self, address: Option<ha::ServerUrl>, auth: ha::Auth) {
+        let hold = self.hold();
+        glib::spawn_future_local(glib::clone!(
+            #[weak(rename_to = app)]
+            self,
+            async move {
+                let result = match address {
+                    Some(address) => ha::auth::revoke(&address, &auth).await,
+                    None => Err(ha::Error::AwayFromHome),
+                };
+                if let Err(err) = result {
+                    log::warn!("Token revocation failed: {err}");
+                    app.show_toast(&gettext(
+                        "Signed out here, but the server could not be told. Remove Sanctum under Security in your Home Assistant profile.",
+                    ));
+                }
+                drop(hold);
+            }
+        ));
     }
 
     fn sync_background_portal(&self) {
@@ -781,7 +885,7 @@ impl Application {
             })
             .build();
         let reconnect = gio::ActionEntry::builder("reconnect")
-            .activate(|app: &Self, _, _| app.client().reconnect())
+            .activate(|app: &Self, _, _| app.reconnect())
             .build();
         let register_again = gio::ActionEntry::builder("register-again")
             .activate(|app: &Self, _, _| {

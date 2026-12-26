@@ -157,6 +157,12 @@ impl Slider {
         self
     }
 
+    /// Shows `value` even just after the user moved the slider.
+    pub fn restore(&self, value: f64) {
+        self.hold.0.set(-USER_HOLD_MICROS);
+        self.set(value);
+    }
+
     pub fn set(&self, value: f64) {
         if self.hold.active() {
             return;

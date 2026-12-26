@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
 use adw::prelude::*;
 use gettextrs::gettext;
 use gtk::glib;
@@ -25,6 +28,7 @@ fn guarded(
     entity: &Entity,
     service: &'static str,
     data: serde_json::Value,
+    on_cancel: impl Fn() + 'static,
 ) {
     let (widget, entity) = (widget.clone().upcast::<gtk::Widget>(), entity.clone());
     glib::spawn_future_local(async move {
@@ -41,6 +45,7 @@ fn guarded(
                 (gettext("_Open"), adw::ResponseAppearance::Destructive)
             };
             if !confirm(&widget, &heading, &action, appearance).await {
+                on_cancel();
                 return;
             }
         }
@@ -68,7 +73,7 @@ pub fn build(entity: &Entity) -> gtk::Widget {
                 if service == "stop_cover" {
                     call(button, &entity, service, json!({}));
                 } else {
-                    guarded(button, &entity, service, json!({}));
+                    guarded(button, &entity, service, json!({}), || {});
                 }
             }
         ));
@@ -80,6 +85,8 @@ pub fn build(entity: &Entity) -> gtk::Widget {
     }
 
     let controls = group("");
+    // Weak, since the slider holds the handler that uses it.
+    let restore: Rc<RefCell<Weak<Slider>>> = Rc::default();
     let position = entity.supports(SET_POSITION).then(|| {
         let slider = Slider::new(
             0.0,
@@ -90,16 +97,33 @@ pub fn build(entity: &Entity) -> gtk::Widget {
                 controls,
                 #[strong]
                 entity,
+                #[strong]
+                restore,
                 move |value| guarded(
                     &controls,
                     &entity,
                     "set_cover_position",
-                    json!({ "position": value.round() })
+                    json!({ "position": value.round() }),
+                    glib::clone!(
+                        #[strong]
+                        entity,
+                        #[strong]
+                        restore,
+                        move || {
+                            let slider = restore.borrow().upgrade();
+                            let position = entity.attribute_f64("current_position");
+                            if let (Some(slider), Some(position)) = (slider, position) {
+                                slider.restore(position);
+                            }
+                        }
+                    )
                 )
             ),
         )
         .with_unit("%");
         controls.add(&slider_row(&gettext("Position"), &slider));
+        let slider = Rc::new(slider);
+        restore.replace(Rc::downgrade(&slider));
         slider
     });
     let tilt = entity.supports(SET_TILT_POSITION).then(|| {

@@ -103,6 +103,14 @@ Do Not Disturb and the screen timeout need permissions the manifest leaves out. 
 
 Location, notifications, the camera, the keyring, background running and links use portals.
 
+## Feedback and support
+
+Bugs and ideas are welcome in the [issue tracker](https://dev.dunevent.net/aj/Sanctum/issues). If you would like to support the work, [donations](https://dunevent.net/donate) are appreciated.
+
+## AI Disclaimer
+
+This project has relied extensively on AI-assisted development, primarily Anthropic's Claude (various models), under human direction and manual testing.
+
 ## License
 
 GPL-3.0-or-later

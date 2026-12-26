@@ -527,6 +527,9 @@ impl Window {
         let view = self.view();
         let base = app.client().active_url();
         if base.is_empty() {
+            // The page signs in to its address by itself when it reconnects,
+            // so it is unloaded where that address must not be used.
+            view.unload();
             return;
         }
         view.set_base(&base);
@@ -747,6 +750,11 @@ impl Window {
         } else {
             self.open_web_view(&app);
             match client.state() {
+                _ if app.keyring_error().is_some() => {
+                    let error = app.keyring_error().map(|err| super::error_text(&err));
+                    self.update_disconnected_page(&error.unwrap_or_default());
+                    "disconnected"
+                }
                 ConnectionState::Connected => "main",
                 ConnectionState::Disconnected => {
                     self.update_disconnected_page(&client.error_message());
