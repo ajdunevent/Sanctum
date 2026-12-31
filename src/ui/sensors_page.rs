@@ -75,7 +75,7 @@ fn location_group(app: &Application) -> adw::PreferencesGroup {
 
     let interval = adw::SpinRow::with_range(1.0, 60.0, 1.0);
     interval.set_title(&gettext("Update Interval"));
-    interval.set_subtitle(&gettext("Minutes between updates while moving"));
+    interval.set_subtitle(&gettext("Minutes between updates to Home Assistant"));
     interval.set_value((settings.uint("location-interval") / 60).max(1) as f64);
     interval.connect_value_notify(glib::clone!(
         #[weak]

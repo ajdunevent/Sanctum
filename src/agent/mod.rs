@@ -15,7 +15,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gio::prelude::*;
 use glib::subclass::Signal;
@@ -34,6 +34,11 @@ const COALESCE: Duration = Duration::from_secs(3);
 /// Services emit several signals per change.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(500);
 const AUDIO_RESTART: u32 = 30;
+/// Network changes within this time keep the location session. A roaming phone
+/// can change access points many times an hour.
+const NETWORK_FIX_AGE: Duration = Duration::from_secs(300);
+/// A request from Home Assistant gets the last fix if it is newer than this.
+const REQUEST_FIX_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -115,6 +120,7 @@ mod imp {
         pub(super) cpu: system::CpuSampler,
         pub(super) tracker: OnceCell<Rc<Tracker>>,
         pub(super) last_fix: RefCell<Option<Fix>>,
+        pub(super) last_fix_at: Cell<Option<Instant>>,
         pub(super) fix_unsent: Cell<bool>,
         /// Unix seconds of the last location Home Assistant accepted.
         pub(super) location_sent_at: Cell<i64>,
@@ -653,7 +659,7 @@ impl Agent {
             if network_after != network_before {
                 // A new network can mean a new place, such as leaving home
                 // Wi-Fi, so a fresh fix is requested.
-                self.request_location_update();
+                self.refresh_location(NETWORK_FIX_AGE);
             }
         }
         self.emit_changed();
@@ -903,19 +909,34 @@ impl Agent {
             tracker.stop();
         }
         self.imp().last_fix.replace(None);
+        self.imp().last_fix_at.set(None);
         self.imp().fix_unsent.set(false);
     }
 
-    /// Asks for a fresh fix, as for HA's `request_location_update` command.
+    /// For HA's `request_location_update` command.
     pub fn request_location_update(&self) {
-        if self.server().boolean("location-enabled") {
-            self.apply_location();
+        let fix_age = self.imp().last_fix_at.get().map(|at| at.elapsed());
+        if fix_age.is_some_and(|age| age < REQUEST_FIX_AGE) {
+            self.send_location();
+        } else {
+            self.refresh_location(REQUEST_FIX_AGE);
+        }
+    }
+
+    /// Asks for a fresh fix, unless location started less than `min_age` ago.
+    fn refresh_location(&self, min_age: Duration) {
+        if self.imp().paused.get() || !self.server().boolean("location-enabled") {
+            return;
+        }
+        if let Some(tracker) = self.imp().tracker.get() {
+            tracker.refresh(min_age);
         }
     }
 
     fn on_fix(&self, fix: Fix) {
         let imp = self.imp();
         imp.last_fix.replace(Some(fix));
+        imp.last_fix_at.set(Some(Instant::now()));
         imp.fix_unsent.set(true);
         self.send_location();
     }

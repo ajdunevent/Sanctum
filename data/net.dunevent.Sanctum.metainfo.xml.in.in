@@ -72,6 +72,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.4" date="2026-12-30">
+      <description>
+        <p>Location:</p>
+        <ul>
+          <li>Sanctum keeps one location session open instead of leaving unused ones behind, including when the system's location service responds slowly.</li>
+          <li>Changing networks no longer starts location over each time, and location comes back if the system portal restarts.</li>
+          <li>The update interval setting now says what it controls: how often Home Assistant is updated.</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.3" date="2026-12-25">
       <description>
         <p>After an update, the background service restarts as the new version by itself, once it has nothing in progress. Updating to this version still needs Sanctum to be opened once.</p>
